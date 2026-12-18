@@ -46,8 +46,14 @@ object PhoneActions{
  /** Legacy entry: number only, never an empty dialer. */
  fun call(c:Context,name:String):Boolean=
    callNumber(c,name)!=CallLogic.CallPlan.NO_NUMBER
- fun openWebsite(c:Context,url:String):Boolean=try{
-   c.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));true}catch(_:Exception){false}
+ fun openWebsite(c:Context,url:String):Boolean{
+   // http/https only: a spoken/screen-derived "website" must never
+   // become an intent://, file:// or app deep link (pay/upi schemes).
+   val scheme=Uri.parse(url.trim()).scheme?.lowercase()
+   if(scheme!="http"&&scheme!="https"){
+     LogBus.log("Refusing non-web URL scheme: $scheme");return false}
+   return try{
+   c.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url.trim())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));true}catch(_:Exception){false}}
  fun webSearch(c:Context,q:String):Boolean=openWebsite(c,"https://www.google.com/search?q="+Uri.encode(q))
  fun settings(c:Context,page:String){val a=when(page){"wifi"->Settings.ACTION_WIFI_SETTINGS
    "bluetooth"->Settings.ACTION_BLUETOOTH_SETTINGS;"battery"->Settings.ACTION_BATTERY_SAVER_SETTINGS
@@ -58,7 +64,8 @@ object PhoneActions{
    .putExtra(Intent.EXTRA_TEXT,text).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
    try{c.startActivity(Intent.createChooser(i,"Share pannu machi").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}catch(_:Exception){}}
  fun timer(c:Context,minutes:Long){val i=Intent(AlarmClock.ACTION_SET_TIMER)
-   .putExtra(AlarmClock.EXTRA_LENGTH,(minutes*60).toInt()).putExtra(AlarmClock.EXTRA_MESSAGE,"MACHI timer")
+   // Clamp: negative/huge spoken values must not overflow Int seconds.
+   .putExtra(AlarmClock.EXTRA_LENGTH,(minutes.coerceIn(1,24*60)*60).toInt()).putExtra(AlarmClock.EXTRA_MESSAGE,"MACHI timer")
    .putExtra(AlarmClock.EXTRA_SKIP_UI,false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
    try{c.startActivity(i)}catch(_:Exception){}}
  fun media(c:Context,action:String){val am=c.getSystemService(AudioManager::class.java)

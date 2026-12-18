@@ -297,7 +297,11 @@ class AgentAccessibilityService : AccessibilityService() {
                     )
                 }
             }
+            // Cap the stack itself: one node with a huge child count
+            // (hostile/broken app tree) must not blow up memory
+            // before the visited cap ever gets a chance to stop us.
             for (i in node.childCount - 1 downTo 0) {
+                if (stack.size >= MAX_VISITED * 2) break
                 node.getChild(i)?.let { stack.addLast(it to depth + 1) }
             }
         }
@@ -576,6 +580,35 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * After [revalidate] refreshed a cached node, does it still
+     * represent what the snapshot said? RecyclerView rows rebind in
+     * place: same node object, new contact. If the node carries its
+     * own text/description, it must still match [query] (exact or
+     * contains). Unlabelled wrappers (label hoisted from a child)
+     * cannot be checked this way and pass — bounds-drift checks and
+     * post-tap screen verification cover those.
+     */
+    private fun freshIdentityMatches(
+        snap: NodeSnapshot,
+        query: String,
+        exact: Boolean
+    ): Boolean {
+        val q = normalizeKey(query)
+        if (q.isEmpty()) return false
+        val fresh = listOf(
+            snap.node.text?.toString().orEmpty(),
+            snap.node.contentDescription?.toString().orEmpty()
+        ).map { normalizeKey(it) }.filter { it.isNotEmpty() }
+        if (fresh.isEmpty()) return true
+        return if (exact) {
+            q in fresh || snap.normLabel in fresh || snap.normDesc in fresh
+        } else {
+            fresh.any { it.contains(q) } ||
+                snap.normLabel in fresh || snap.normDesc in fresh
+        }
+    }
+
     // --------------------------------------------------------------- click
 
     /**
@@ -621,6 +654,13 @@ class AgentAccessibilityService : AccessibilityService() {
     private fun clickText(query: String, logMiss: Boolean): Boolean {
         val snap = findSnapshot(query) ?: run {
             if (logMiss) LogBus.log("Not found on screen: $query")
+            return false
+        }
+        // Recycled-node guard: the refreshed node must still be the
+        // thing the snapshot matched, not a rebound row.
+        if (!freshIdentityMatches(snap, query, exact = false)) {
+            LogBus.log("Tap '$query' refused: node identity changed")
+            markDirty()
             return false
         }
         val ok = clickNodeInternal(snap.node, prevalidated = true)
@@ -688,6 +728,11 @@ class AgentAccessibilityService : AccessibilityService() {
             LogBus.log("Exact text not found on screen: $query")
             return false
         }
+        if (!freshIdentityMatches(snap, query, exact = true)) {
+            LogBus.log("Tap exact '$query' refused: node identity changed")
+            markDirty()
+            return false
+        }
         val ok = clickNodeInternal(snap.node, prevalidated = true)
         LogBus.log("Tap exact '$query' -> $ok")
         if (ok) markDirty()
@@ -727,6 +772,14 @@ class AgentAccessibilityService : AccessibilityService() {
      * first because ACTION_CLICK on a mis-ranked node is exactly how
      * the popup happened; the wide row's ACTION_CLICK is the fallback.
      */
+    /** Two distinct exact-name rows visible: tapping either is a guess. */
+    fun hasAmbiguousChatRows(contact: String): Boolean {
+        val candidates = RecoveryLogic.rankChatRowCandidates(
+            screenNodes(), contact, screenWidthPx()
+        )
+        return RecoveryLogic.distinctExactRowBands(candidates) > 1
+    }
+
     fun clickChatRowTextArea(contact: String, attempt: Int = 0): Boolean {
         val snaps = snapshot().filter { !it.password }
         val candidates = RecoveryLogic.rankChatRowCandidates(
@@ -736,12 +789,42 @@ class AgentAccessibilityService : AccessibilityService() {
             LogBus.log("Chat row not found for '$contact' (avatar-only or absent)")
             return false
         }
+        if (RecoveryLogic.distinctExactRowBands(candidates) > 1) {
+            LogBus.log("Chat row '$contact' ambiguous: multiple exact rows")
+            return false
+        }
         val byKey = snaps.associateBy { it.toScreenNode() }
         for (candidate in candidates) {
             val snap = byKey[candidate] ?: continue
             if (!revalidate(snap.node)) continue
+            // Bounds drift / recycled row guard: revalidate refreshed
+            // the node, so compare its FRESH identity and bounds with
+            // the snapshot. A list that scrolled or rebound the row to
+            // another contact since the snapshot must not be tapped
+            // at the stale point (that opens the wrong chat).
+            val fresh = Rect()
+            snap.node.getBoundsInScreen(fresh)
+            val drift = kotlin.math.abs(fresh.centerY() - candidate.centerY)
+            if (drift > maxOf(60, candidate.height / 2)) {
+                LogBus.log("Chat row '$contact' drifted ${drift}px, skipping")
+                markDirty()
+                continue
+            }
+            if (!freshIdentityMatches(snap, contact, exact = true)) {
+                LogBus.log("Chat row '$contact' identity changed, skipping")
+                markDirty()
+                continue
+            }
+            if (fresh.centerY() !in 0..(screenHeightPx() * 0.96).toInt()) {
+                LogBus.log("Chat row '$contact' centre off-screen, skipping")
+                continue
+            }
+            val freshCandidate = candidate.copy(
+                top = fresh.top, bottom = fresh.bottom,
+                left = fresh.left, right = fresh.right
+            )
             val (x, y) = RecoveryLogic.chatRowTapPoint(
-                candidate, screenWidthPx(), attempt
+                freshCandidate, screenWidthPx(), attempt
             )
             LogBus.log(
                 "Tap chat row text area '$contact' at (${x.toInt()},${y.toInt()})" +
@@ -814,7 +897,22 @@ class AgentAccessibilityService : AccessibilityService() {
         for (title in titles) {
             val snap = byKey[title] ?: continue
             if (!revalidate(snap.node)) continue
-            val (x, y) = RecoveryLogic.videoTapPoint(title, dm.widthPixels)
+            // Drift/rebind guard: tap the fresh bounds only if the
+            // node still shows this title and has not moved a row.
+            val fresh = Rect()
+            snap.node.getBoundsInScreen(fresh)
+            if (kotlin.math.abs(fresh.centerY() - title.centerY) >
+                maxOf(60, title.height / 2) ||
+                !freshIdentityMatches(snap, title.label, exact = true)
+            ) {
+                LogBus.log("Video title drifted/rebound, skipping")
+                markDirty()
+                continue
+            }
+            val (x, y) = RecoveryLogic.videoTapPoint(
+                title.copy(top = fresh.top, bottom = fresh.bottom),
+                dm.widthPixels
+            )
             LogBus.log("Tap video title '${title.label.take(60)}' at (${x.toInt()},${y.toInt()})")
             if (tapAt(x, y)) return title.label
         }
@@ -824,7 +922,19 @@ class AgentAccessibilityService : AccessibilityService() {
         for (card in cards) {
             val snap = byKey[card] ?: continue
             if (!revalidate(snap.node)) continue
-            val (x, y) = RecoveryLogic.videoTapPoint(card, dm.widthPixels)
+            val fresh = Rect()
+            snap.node.getBoundsInScreen(fresh)
+            if (kotlin.math.abs(fresh.centerY() - card.centerY) >
+                maxOf(60, card.height / 2)
+            ) {
+                LogBus.log("Video card drifted, skipping")
+                markDirty()
+                continue
+            }
+            val (x, y) = RecoveryLogic.videoTapPoint(
+                card.copy(top = fresh.top, bottom = fresh.bottom),
+                dm.widthPixels
+            )
             LogBus.log("Tap video card '${card.label.take(60)}' at (${x.toInt()},${y.toInt()})")
             if (tapAt(x, y)) return card.label.ifEmpty { "video" }
             if (clickNodeInternal(snap.node, prevalidated = true)) {
@@ -862,6 +972,11 @@ class AgentAccessibilityService : AccessibilityService() {
                     snap.node.hintText?.toString()
                         ?.let { normalizeKey(it).contains(hint) } == true
             }?.takeIf { revalidate(it.node) }?.let { return it.node }
+            // A hint was given and nothing matches it: fail, do not
+            // fall back to any field. The fallback typed into the
+            // wrong box (search instead of message); callers that
+            // truly accept any field call again with no hint.
+            return null
         }
         editables.firstOrNull { it.node.isFocused && revalidate(it.node) }
             ?.let { return it.node }
@@ -907,7 +1022,9 @@ class AgentAccessibilityService : AccessibilityService() {
                 // Cleared field shows empty text or its hint.
                 actual.isEmpty() || actual == node.hintText?.toString()
             } else {
-                actual == expected || actual.contains(expected)
+                // Exact (trimmed) only: "contains" would bless a paste
+                // that appended to an old draft, sending both texts.
+                actual.trim() == expected.trim()
             }
         } catch (_: Exception) {
             false
@@ -1057,6 +1174,12 @@ class AgentAccessibilityService : AccessibilityService() {
                 return true
             }
         }
+        // Scrollable nodes exist but all refused the action: that is
+        // end-of-list, not a cue for a blind swipe (which can seek a
+        // video, pull-to-refresh, or hit a button) and which always
+        // "succeeds", defeating scrollUntil's end detection. Gesture
+        // only when nothing claims to be scrollable (custom views).
+        if (candidates.isNotEmpty()) return false
         val dm = resources.displayMetrics
         return if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
             swipe(dm.widthPixels / 2f, dm.heightPixels * 0.75f, dm.widthPixels / 2f, dm.heightPixels * 0.3f, 280)
@@ -1111,6 +1234,10 @@ class AgentAccessibilityService : AccessibilityService() {
         for (snap in snaps) {
             hash = hash * 31 + snap.normLabel.hashCode()
             hash = hash * 31 + snap.normDesc.hashCode()
+            // Bounds too: a list of identically-labelled rows still
+            // changes signature while it is actually moving, so a
+            // repeat really means end-of-list.
+            hash = hash * 31 + snap.bounds.top
         }
         return hash
     }
@@ -1119,6 +1246,14 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** 60 ms gesture tap — long enough to register, short enough to feel instant. */
     fun tapAt(x: Float, y: Float): Boolean {
+        // Refuse off-screen points (stale bounds of a half-scrolled
+        // row): dispatch would report success and tap nothing — or
+        // whatever system UI sits at the edge.
+        val dm = resources.displayMetrics
+        if (x < 0 || y < 0 || x > dm.widthPixels || y > dm.heightPixels) {
+            LogBus.log("Tap refused off-screen (${x.toInt()},${y.toInt()})")
+            return false
+        }
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, TAP_MS))

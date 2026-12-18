@@ -75,11 +75,15 @@ REFUSED_RE = re.compile(
     r"passwd|pin|cvv|upi|card number|bank transfer|transfer money|"
     r"send money)\b", re.IGNORECASE)
 # Destructive but sometimes legitimate: needs explicit confirm=True.
+# Send / order / buy / submit are here too: a message or order leaving
+# the PC always needs the human's confirmation, never a bare click.
 DESTRUCTIVE_RE = re.compile(
-    r"^\s*close\s*$|\b(discard|don'?t save|do not save|"
+    r"^\s*(?:close|order)\s*$|\b(discard|don'?t save|do not save|"
     r"close without saving|shut ?down|restart|sign out|log ?out|"
     r"reset|overwrite|replace file|empty (?:the )?recycle|"
-    r"clear (?:all|history|data|cache))\b", re.IGNORECASE)
+    r"clear (?:all|history|data|cache)|"
+    r"send|place order|order now|buy(?: now)?|submit)\b",
+    re.IGNORECASE)
 
 
 def _classify_text(value) -> str:

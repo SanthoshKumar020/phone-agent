@@ -72,6 +72,8 @@ class VoiceManager(private val ctx: Context) {
         var retriedOnline = false
         var lastPartial = ""
         var stableCount = 0
+        /** When [lastPartial] was first seen; early-commit grace clock. */
+        var lastPartialSinceMs = 0L
         var finished = false
     }
 
@@ -79,9 +81,20 @@ class VoiceManager(private val ctx: Context) {
     @Volatile private var speakTurnId = -1L
     @Volatile private var spokenText = ""
     @Volatile private var utteranceId = ""
+    /** Set by shutdown(); a dead manager must never take the mic/TTS floor again. */
+    @Volatile private var shutDown = false
+    /** Latest-speak-wins generation; stale speak/poll work drops itself. */
+    private val speakGen = java.util.concurrent.atomic.AtomicLong(0)
 
     init {
         tts = TextToSpeech(ctx.applicationContext) { status ->
+            if (shutDown) {
+                // Init finished after shutdown(): don't resurrect a
+                // shut-down engine as "ready" (speak() would then
+                // hold the SPEAK floor forever with no onDone).
+                try { tts?.shutdown() } catch (_: Exception) {}
+                return@TextToSpeech
+            }
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) {
                 // Prefer Tamil voice if the phone has it, else Indian English.
@@ -104,8 +117,11 @@ class VoiceManager(private val ctx: Context) {
     // ---------------- TTS / barge-in ----------------
 
     fun speak(text: String) {
+        if (shutDown) return
         LogBus.log("Speak: $text")
+        val gen = speakGen.incrementAndGet()
         main.post {
+            if (shutDown || gen != speakGen.get()) return@post // superseded
             // A spoken reply outranks standby wake and any barge
             // listener; a live command listen is cancelled first so
             // our own voice is never transcribed as a command.
@@ -124,7 +140,18 @@ class VoiceManager(private val ctx: Context) {
             }
             speaking = true
             utteranceId = "agent-$turn"
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            val rc = try {
+                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            } catch (_: Exception) { TextToSpeech.ERROR }
+            if (rc != TextToSpeech.SUCCESS) {
+                // Engine rejected it: no onDone will ever arrive, so
+                // free the floor now instead of wedging wake/listen.
+                speaking = false
+                utteranceId = ""
+                speakTurnId = -1L
+                MachiMic.fsm.release(turn)
+                return@post
+            }
             if (text.length >= bargeInMinChars || onBargeIn != null) {
                 // Small delay: let TTS onset pass before listening,
                 // so the first syllable of our own voice is not
@@ -135,14 +162,22 @@ class VoiceManager(private val ctx: Context) {
     }
 
     fun speakAndThen(text: String, delayMs: Long = 1400, then: () -> Unit) {
+        if (shutDown) return
         speak(text)
+        val gen = speakGen.get()
         val earliest = System.currentTimeMillis() + delayMs
         val deadline = earliest + 5_000
         fun poll() {
+            // Superseded by a newer speak() or shut down: this
+            // continuation must not stopSpeaking() the newer reply
+            // nor fire listen/confirm callbacks from a dead manager.
+            if (shutDown || gen != speakGen.get()) return
             val now = System.currentTimeMillis()
             if ((!speaking && now >= earliest) || now >= deadline) {
                 stopSpeaking() // also kills any barge listener, frees mic
-                then()
+                try { then() } catch (e: Exception) {
+                    LogBus.log("speakAndThen continuation failed: ${e.message}")
+                }
             } else {
                 main.postDelayed({ poll() }, 200)
             }
@@ -152,9 +187,13 @@ class VoiceManager(private val ctx: Context) {
 
     private fun onTtsFinished(id: String?) {
         main.post {
-            if (id != utteranceId) return@post
+            if (id.isNullOrEmpty() || id != utteranceId) return@post
             speaking = false
-            cancelSession() // barge listener, if any
+            utteranceId = ""
+            // Only the barge listener belongs to this utterance. A
+            // command LISTEN started after stopSpeaking() must never
+            // be cancelled by a late TTS onDone/onStop.
+            if (session?.owner == MicOwner.BARGE_IN) cancelSession()
             if (speakTurnId > 0) MachiMic.fsm.release(speakTurnId)
             speakTurnId = -1L
         }
@@ -164,7 +203,8 @@ class VoiceManager(private val ctx: Context) {
     fun stopSpeaking() {
         try { tts?.stop() } catch (_: Exception) {}
         speaking = false
-        cancelSession()
+        utteranceId = "" // late onDone for this utterance is now stale
+        if (session?.owner == MicOwner.BARGE_IN) cancelSession()
         if (speakTurnId > 0) MachiMic.fsm.release(speakTurnId)
         speakTurnId = -1L
     }
@@ -216,7 +256,9 @@ class VoiceManager(private val ctx: Context) {
         onPartialOverride: ((String) -> Unit)? = null,
         earlyCommit: Boolean = true
     ) {
+        if (shutDown) { onError("Voice manager shut down"); return }
         main.post {
+            if (shutDown) { onError("Voice manager shut down"); return@post }
             if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
                 onError("Speech recognition not available on this phone")
                 return@post
@@ -247,7 +289,9 @@ class VoiceManager(private val ctx: Context) {
         onError: (String) -> Unit,
         onPreempted: () -> Unit
     ) {
+        if (shutDown) { onError("Voice manager shut down"); return }
         main.post {
+            if (shutDown) { onError("Voice manager shut down"); return@post }
             if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
                 onError("Speech recognition not available on this phone")
                 return@post
@@ -265,15 +309,23 @@ class VoiceManager(private val ctx: Context) {
     }
 
     private fun startRecognizer(s: Session) {
-        val sr: SpeechRecognizer = if (
-            Build.VERSION.SDK_INT >= 31 && !s.retriedOnline &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)
-        ) {
-            s.usedOnDevice = true
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx.applicationContext)
-        } else {
-            s.usedOnDevice = false
-            SpeechRecognizer.createSpeechRecognizer(ctx.applicationContext)
+        // create*SpeechRecognizer can throw (no service / OEM bug);
+        // an uncaught throw here would leave the session + mic floor
+        // held forever with no callback to the caller.
+        val sr: SpeechRecognizer = try {
+            if (
+                Build.VERSION.SDK_INT >= 31 && !s.retriedOnline &&
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)
+            ) {
+                s.usedOnDevice = true
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx.applicationContext)
+            } else {
+                s.usedOnDevice = false
+                SpeechRecognizer.createSpeechRecognizer(ctx.applicationContext)
+            }
+        } catch (e: Exception) {
+            finishWithError(s, "Mic start aagala: ${e.message}")
+            return
         }
         s.recognizer = sr
         listening = true
@@ -331,8 +383,12 @@ class VoiceManager(private val ctx: Context) {
                 } else {
                     s.lastPartial = norm
                     s.stableCount = 1
-                    s.onPartial?.invoke(p)
-                    if (s.owner == MicOwner.LISTEN) onPartial?.invoke(p)
+                    s.lastPartialSinceMs = System.currentTimeMillis()
+                    // Speculative hooks must never crash the recognizer callback.
+                    try { s.onPartial?.invoke(p) } catch (_: Exception) {}
+                    if (s.owner == MicOwner.LISTEN) {
+                        try { onPartial?.invoke(p) } catch (_: Exception) {}
+                    }
                 }
                 maybeEarlyCommit(s, p)
             }
@@ -358,15 +414,25 @@ class VoiceManager(private val ctx: Context) {
     }
 
     /**
-     * Commit a complete whitelist command from a partial: either the
-     * same partial arrived twice (recognizer settled) or it stayed
-     * unchanged for 350ms. Saves the endpoint silence on the fast
-     * path ("scroll pannu", "youtube open pannu", "machi stop"…).
+     * Commit a complete whitelist command from a partial, but never
+     * sooner than 350ms after that exact partial was first seen —
+     * on BOTH paths. The same-partial-twice path alone could commit
+     * almost instantly, before a late "vendam" lands ("youtube open
+     * pannu … vendam"); the 350ms floor is the negation-grace window
+     * (any new word changes lastPartial and voids the pending
+     * commit). Still saves most of the 600ms endpoint silence.
+     * Residual, stated plainly: a "vendam" after a >350ms pause can
+     * still arrive post-commit for safe actions (open/scroll/back);
+     * slot/dangerous commands are never early-committed at all
+     * (EarlyCommit whitelist), and confirm listens pass
+     * earlyCommit=false.
      */
     private fun maybeEarlyCommit(s: Session, partial: String) {
         if (!s.earlyCommit || s.owner != MicOwner.LISTEN) return
         if (!EarlyCommit.isComplete(partial)) return
-        if (s.stableCount >= 2) {
+        if (s.stableCount >= 2 &&
+            System.currentTimeMillis() - s.lastPartialSinceMs >= 350
+        ) {
             LogBus.log("Early commit: \"$partial\"")
             finishWithResult(s, partial)
             return
@@ -398,7 +464,11 @@ class VoiceManager(private val ctx: Context) {
         if (session === s) session = null
         listening = false
         if (s.owner != MicOwner.BARGE_IN) MachiMic.fsm.release(s.turnId)
-        s.onResult(text)
+        // Caller bugs (engine throw) must not crash the recognizer
+        // callback thread; session/floor are already cleaned up.
+        try { s.onResult(text) } catch (e: Exception) {
+            LogBus.log("Voice onResult failed: ${e.message}")
+        }
     }
 
     private fun finishWithError(s: Session, msg: String) {
@@ -408,7 +478,9 @@ class VoiceManager(private val ctx: Context) {
         if (session === s) session = null
         listening = false
         if (s.owner != MicOwner.BARGE_IN) MachiMic.fsm.release(s.turnId)
-        s.onError(msg)
+        try { s.onError(msg) } catch (e: Exception) {
+            LogBus.log("Voice onError failed: ${e.message}")
+        }
     }
 
     /** Cancel this instance's live session without delivering callbacks. */
@@ -423,7 +495,19 @@ class VoiceManager(private val ctx: Context) {
             try { sr?.cancel() } catch (_: Exception) {}
             try { sr?.destroy() } catch (_: Exception) {}
         }
-        if (notifyPreempted) s.onPreempted?.invoke()
+        if (notifyPreempted) {
+            val preempted = s.onPreempted
+            if (preempted != null) {
+                try { preempted() } catch (_: Exception) {}
+            } else if (s.owner == MicOwner.LISTEN) {
+                // A preempted command/confirm listen has no
+                // onPreempted hook; without this its caller waits
+                // forever (e.g. speak() force-releasing a pending
+                // confirmation listen). WAKE sessions always pass
+                // onPreempted, so they never get a spurious error.
+                try { s.onError("Mic vera velai ku poachu machi") } catch (_: Exception) {}
+            }
+        }
     }
 
     fun stopListening() {
@@ -444,9 +528,19 @@ class VoiceManager(private val ctx: Context) {
     }
 
     fun shutdown() {
+        shutDown = true
+        speakGen.incrementAndGet() // drop pending speak/poll work
+        // Release a live LISTEN/WAKE floor too: cancelling only the
+        // recognizer left MachiMic owned by this dead manager, so a
+        // later SPEAK (which cannot preempt LISTEN) was dropped
+        // forever. BARGE_IN shares the speak turn, released below.
+        val s = session
         cancelSession()
+        if (s != null && s.owner != MicOwner.BARGE_IN) MachiMic.fsm.release(s.turnId)
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+        ttsReady = false
         speaking = false
+        utteranceId = ""
         if (speakTurnId > 0) MachiMic.fsm.release(speakTurnId)
         speakTurnId = -1L
     }

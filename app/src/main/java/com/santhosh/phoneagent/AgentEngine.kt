@@ -397,7 +397,11 @@ class AgentEngine(
                             if (answer == null) { answer = yes; lock.notifyAll() }
                         }
                     },
-                    onError = { /* overlay buttons still available */ }
+                    onError = { /* overlay buttons still available */ },
+                    // Never early-commit a confirmation: a partial
+                    // like "seri, youtube open pannu vendam" must not
+                    // commit as YES before the "vendam" arrives.
+                    earlyCommit = false
                 )
             }, listenDelayMs)
         }
@@ -447,7 +451,10 @@ class AgentEngine(
                 },
                 onError = {
                     synchronized(lock) { heardAny = true; lock.notifyAll() }
-                }
+                },
+                // Choice answers are confirmations too: no early
+                // commit on a partial name/number.
+                earlyCommit = false
             )
         }, delayMs)
         synchronized(lock) {
@@ -484,11 +491,21 @@ class AgentEngine(
             if (index >= options.size) break
             if (words.any { h == it || h.startsWith("$it ") || h.endsWith(" $it") }) return index
         }
-        // Or the user just said the name again.
-        val best = options.withIndex()
+        // Or the user just said the name again. Require a clear margin:
+        // options "Arun Kumar"/"Arun Vijay" + heard "Arun" scores both
+        // ~0.94 — picking the first would re-guess exactly the
+        // ambiguity the question was asked to resolve. No margin =
+        // no pick; the caller aborts instead of messaging wrongly.
+        val scored = options.withIndex()
             .map { it.index to ContactResolver.score(h, it.value) }
-            .maxByOrNull { it.second }
-        return if (best != null && best.second >= 0.80) best.first else null
+            .sortedByDescending { it.second }
+        val best = scored.firstOrNull() ?: return null
+        val second = scored.getOrNull(1)?.second ?: 0.0
+        return if (best.second >= 0.80 && best.second - second >= 0.08) {
+            best.first
+        } else {
+            null
+        }
     }
 
     // ------------------------------------------------------- contact resolve
@@ -525,7 +542,23 @@ class AgentEngine(
                 val options = resolution.alternatives
                     .filter { it.score >= 0.55 }.take(4)
                     .ifEmpty { listOfNotNull(resolution.best) }
-                val names = options.map { it.candidate.displayName }
+                // Identical names (two Aruns, or one Arun with two
+                // numbers) are indistinguishable by name alone: add
+                // the number's last 4 digits so the choice is real.
+                val duplicateNames = options
+                    .groupBy { it.candidate.displayName.lowercase() }
+                    .filterValues { it.size > 1 }.keys
+                val names = options.map { opt ->
+                    val c = opt.candidate
+                    val last4 = ContactResolver.phoneKey(c.phone).takeLast(4)
+                    if (c.displayName.lowercase() in duplicateNames &&
+                        last4.isNotEmpty()
+                    ) {
+                        "${c.displayName} $last4"
+                    } else {
+                        c.displayName
+                    }
+                }
                 val question = buildString {
                     append("Machi, ${names.size} peru match aaguranga: ")
                     names.forEachIndexed { i, name -> append("${i + 1} $name. ") }
@@ -1558,6 +1591,17 @@ class AgentEngine(
     private fun tapDialCallButton(s: AgentAccessibilityService): Boolean {
         repeat(3) { attempt ->
             checkAlive()
+            // Only auto-tap inside a dialer. If ACTION_DIAL landed in
+            // a chooser / another app, a labelled "call" node or an
+            // unlabelled FAB there is not ours to press.
+            val pkg = s.currentPackage().lowercase()
+            if (!listOf("dialer", "contacts", "phone", "telecom")
+                    .any { pkg.contains(it) }
+            ) {
+                LogBus.log("Dial auto-tap refused: foreground is $pkg")
+                settle(1200, quietMs = 150)
+                return@repeat
+            }
             val nodes = s.screenNodes().filter { !it.editable }
             val button = nodes.filter { node ->
                 CallLogic.isCallButton(node.label, node.desc, node.resourceId)
@@ -1883,8 +1927,10 @@ class AgentEngine(
                 else RecoveryLogic.WhatsAppScreen.UNKNOWN
             val draft = if (foreground) s.draftTextStrict(whatsAppMessageHints)
                 else null
+            // Exact draft only: a longer draft merely containing the
+            // confirmed text would send words the user never confirmed.
             val draftPresent = draft != null &&
-                (draft == message || draft.contains(message))
+                draft.trim() == message.trim()
             val sendVisible = foreground &&
                 (s.isExactTextVisible("Send") ||
                     s.isExactTextVisible("Send message"))
@@ -2014,6 +2060,17 @@ class AgentEngine(
                 continue
             }
             checkAlive()
+            // Two exact-name rows on screen: tapping either is a
+            // guess between two people. Fail safe and let the user
+            // open the right chat; re-issuing then finds it open.
+            if (s.hasAmbiguousChatRows(contact)) {
+                voice.speak(
+                    "Machi, $contact nu rendu peru theriyuranga. " +
+                        "Correct chat-a neeye open pannidu, apram " +
+                        "marupadiyum sollu, naan anupidren"
+                )
+                return false
+            }
             if (!s.clickChatRowTextArea(contact, attempt)) {
                 LogBus.log("WhatsApp row text tap failed, attempt $attempt")
                 continue

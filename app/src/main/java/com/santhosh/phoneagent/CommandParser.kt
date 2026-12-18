@@ -133,7 +133,20 @@ object CommandParser {
         if (s.isEmpty()) return false
         if (s.contains("machi stop") || s.contains("stop machi") ||
             s.contains("machi vendam") || s.contains("vendam machi") ||
-            s.contains("machi vendaam") || s.contains("vendaam machi")
+            s.contains("machi vendaam") || s.contains("vendaam machi") ||
+            s.contains("machi illa") || s.contains("illa machi") ||
+            s == "never mind" || s.endsWith(" never mind")
+        ) return true
+        // Late negation after a completed command cluster wins even
+        // in a protected context: "whatsapp la arun ku hi message
+        // pannu vendam" negates the command, it is not message
+        // content (content sits before "nu message pannu").
+        if (Regex(
+                "\\b(message pannu|order pannu|call pannu|send pannu|" +
+                    "anupu|open pannu|scroll pannu) " +
+                    "(vendam|vendaam|cancel|niruthu|don't|dont|illa|no|" +
+                    "வேண்டாம்)$"
+            ).containsMatchIn(s)
         ) return true
         val protectedContext =
             (s.contains("whatsapp") && s.contains(" ku ")) ||
@@ -147,9 +160,16 @@ object CommandParser {
                 s.contains("teach routine")
         if (protectedContext) return false
         val tokens = s.split(" ")
-        return tokens.any {
-            it in listOf("stop", "vendam", "vendaam", "cancel", "niruthu", "niruthidu")
-        } || s in listOf("leave", "வேண்டாம்", "நிறுத்து")
+        if (tokens.any {
+                it in listOf("stop", "vendam", "vendaam", "cancel", "niruthu",
+                    "niruthidu", "don't", "dont", "வேண்டாம்", "நிறுத்து")
+            }
+        ) return true
+        // Trailing "illa"/"no" negates the command ("youtube open
+        // pannu illa"); mid-sentence "illa" is self-correction
+        // ("youtube illa instagram la...") and must not stop.
+        if (tokens.size > 1 && tokens.last() in listOf("illa", "no")) return true
+        return s in listOf("leave", "வேண்டாம்", "நிறுத்து")
     }
 
     fun parse(rawInput: String): AgentCommand {
@@ -946,15 +966,25 @@ object CommandParser {
      */
     fun isYes(s: String): Boolean {
         if (isNo(s)) return false
-        val n = norm(s)
-        return listOf("yes", "aama", "aamaa", "ama", "ok", "okay", "seri", "sari", "pannu",
-            "send pannu", "anupu", "confirm", "ஆமா", "சரி").any { n == it || n.startsWith("$it ") }
+        val tokens = norm(s).split(" ").filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return false
+        // Pure yes utterance only: every token must be yes-vocabulary.
+        // A leading "seri/ok/aama" on a *command* ("seri youtube open
+        // pannu", "ok delete pannu") heard by a confirmation listen
+        // must never approve a pending send/order/call.
+        val vocab = setOf("yes", "aama", "aamaa", "ama", "ok", "okay",
+            "seri", "sari", "pannu", "send", "anupu", "anuppu", "confirm",
+            "machi", "da", "ஆமா", "சரி")
+        val core = setOf("yes", "aama", "aamaa", "ama", "ok", "okay",
+            "seri", "sari", "pannu", "send", "anupu", "anuppu", "confirm",
+            "ஆமா", "சரி")
+        return tokens.all { it in vocab } && tokens.any { it in core }
     }
 
     fun isNo(s: String): Boolean {
         val n = norm(s)
         val tokens = n.split(" ")
         return listOf("no", "illa", "vendam", "vendaam", "cancel", "stop", "niruthu",
-            "இல்லை", "வேண்டாம்").any { it in tokens }
+            "don't", "dont", "இல்லை", "வேண்டாம்").any { it in tokens }
     }
 }

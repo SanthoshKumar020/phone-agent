@@ -62,6 +62,7 @@ from urllib.parse import parse_qs, urlparse
 DEFAULT_PORT = 8766
 PAIRING_TTL_SECONDS = 300          # 5 minutes, same as the Windows agent
 MAX_BODY_BYTES = 64 * 1024
+REQUEST_TIMEOUT_SECONDS = 15       # socket timeout: no hung threads
 NONCE_WINDOW_SECONDS = 120         # timestamp skew / replay window
 MAX_REGISTER_FAILURES = 10         # wrong pairing codes per TTL window
 
@@ -87,7 +88,8 @@ def validate_scopes(scopes) -> list[str] | None:
 
 SENSITIVE_RE = re.compile(
     r"\b(otp|one[- ]?time (?:password|code)|password|passwd|pin|cvv|"
-    r"pay|payment|transfer money|send money|bank|upi|card number)\b",
+    r"pay|payment|checkout|transfer money|send money|bank|upi|"
+    r"card number|login pannu|sign in pannu)\b",
     re.IGNORECASE)
 DELETE_RE = re.compile(
     r"\b(delete|remove|erase|wipe|format|uninstall|delete pannu|azhichi)\b",
@@ -95,7 +97,12 @@ DELETE_RE = re.compile(
 CONFIRM_INTENTS_RE = re.compile(
     r"^(create|make)\s+(a\s+)?folder\b|^rename\b|^move\b|^copy\b|"
     r"\b(close|quit)\b.*\b(chrome|vscode|notepad|explorer|firefox|edge)\b|"
-    r"\b(chrome|vscode|notepad|explorer|firefox|edge)\b.*\bclose\b",
+    r"\b(chrome|vscode|notepad|explorer|firefox|edge)\b.*\bclose\b|"
+    # Send / order / buy / submit and destructive UI targets: queued
+    # only with the human's confirm flag (agent re-checks on the PC).
+    r"\bclick\b.*\b(send|order|buy|submit|discard|don'?t save|"
+    r"shut ?down|restart|sign out)\b|"
+    r"^(send|order|buy|submit)\b",
     re.IGNORECASE)
 
 
@@ -297,8 +304,8 @@ class Backend:
                              ", ".join(sorted(ALL_SCOPES))}
         code = f"{secrets.randbelow(1_000_000):06d}"
         expires = time.time() + PAIRING_TTL_SECONDS
-        self._register_failures = []  # admin minting resets the cap
         with self._lock, self._conn:
+            self._register_failures = []  # admin minting resets the cap
             # Purge dead codes so expiry is enforced, not just checked.
             self._conn.execute(
                 "DELETE FROM pairing_codes WHERE expires_at < ?",
@@ -326,16 +333,19 @@ class Backend:
                              ", ".join(sorted(ALL_SCOPES))}
         code_hash = sha256_hex(str(pairing_code).strip())
         now = time.time()
-        self._register_failures = [t for t in self._register_failures
-                                   if now - t < PAIRING_TTL_SECONDS]
-        if len(self._register_failures) >= MAX_REGISTER_FAILURES:
-            with self._lock, self._conn:
+        # Rate-limit check AND failure recording happen under the same
+        # lock: checking before the lock let a parallel burst of
+        # guesses all pass the check before any failure was recorded.
+        with self._lock, self._conn:
+            self._register_failures = [
+                t for t in self._register_failures
+                if now - t < PAIRING_TTL_SECONDS]
+            if len(self._register_failures) >= MAX_REGISTER_FAILURES:
                 self._audit("anonymous", "register_rate_limited",
                             failures=len(self._register_failures))
-            return {"ok": False, "rate_limited": True,
-                    "error": "too many wrong pairing codes; admin must "
-                             "mint a fresh code"}
-        with self._lock, self._conn:
+                return {"ok": False, "rate_limited": True,
+                        "error": "too many wrong pairing codes; admin "
+                                 "must mint a fresh code"}
             row = self._conn.execute(
                 "SELECT * FROM pairing_codes WHERE code_hash = ?",
                 (code_hash,)).fetchone()
@@ -565,31 +575,76 @@ class Backend:
 def make_handler(backend: Backend):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MachiBackend/1.0"
+        # A client that stalls mid-headers/body must not pin a thread
+        # forever (slowloris on the LAN).
+        timeout = REQUEST_TIMEOUT_SECONDS
 
         def log_message(self, fmt, *args):
             sys.stderr.write("[machi-backend] " + (fmt % args) + "\n")
 
+        def handle_one_request(self):
+            self._response_sent = False
+            try:
+                super().handle_one_request()
+            except TimeoutError:
+                self.close_connection = True  # stalled client: just drop
+            except Exception:
+                # Never drop the connection silently on a handler bug:
+                # JSON 500 if nothing was sent yet, then close.
+                self.close_connection = True
+                if not getattr(self, "_response_sent", False):
+                    try:
+                        self._send(500, {"ok": False,
+                                         "error": "internal error"})
+                    except Exception:
+                        pass
+
         def _send(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode("utf-8")
+            self._response_sent = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _body(self) -> dict:
+        def _body(self) -> dict | None:
+            """Parsed JSON object, or None after sending 400/413.
+
+            Malformed/oversized bodies are rejected here so they are
+            never mistaken for an empty request (which used to burn
+            pairing attempts / nonces downstream)."""
+            if self.headers.get("Transfer-Encoding"):
+                self._send(400, {"ok": False,
+                                 "error": "chunked bodies not supported"})
+                return None
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                return {}  # malformed header: empty body, JSON error upstream
-            if length < 0 or length > MAX_BODY_BYTES:
-                return {}
+                self._send(400, {"ok": False,
+                                 "error": "bad Content-Length"})
+                return None
+            if length < 0:
+                self._send(400, {"ok": False,
+                                 "error": "bad Content-Length"})
+                return None
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True  # body left unread
+                self._send(413, {"ok": False,
+                                 "error": "body too large"})
+                return None
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 data = json.loads(raw or b"{}")
-                return data if isinstance(data, dict) else {}
             except Exception:
-                return {}
+                self._send(400, {"ok": False,
+                                 "error": "body must be valid JSON"})
+                return None
+            if not isinstance(data, dict):
+                self._send(400, {"ok": False,
+                                 "error": "body must be a JSON object"})
+                return None
+            return data
 
         def _token(self) -> str:
             header = self.headers.get("Authorization", "")
@@ -692,6 +747,8 @@ def make_handler(backend: Backend):
         def do_POST(self):
             parsed = urlparse(self.path)
             data = self._body()
+            if data is None:
+                return
             if parsed.path == "/pairing-codes":
                 if not self._admin_or_401() or not self._nonce_ok("admin"):
                     return
@@ -736,15 +793,21 @@ def make_handler(backend: Backend):
             parsed = urlparse(self.path)
             m = re.match(r"^/devices/([A-Za-z0-9]+)/scopes$", parsed.path)
             if m:
+                # Body first: a malformed body must not burn the nonce.
+                data = self._body()
+                if data is None:
+                    return
                 if not self._admin_or_401() or not self._nonce_ok("admin"):
                     return
-                data = self._body()
                 result = backend.set_device_scopes(m.group(1),
                                                    data.get("scopes"))
                 return self._send(200 if result["ok"] else 400, result)
             m = re.match(r"^/tasks/([A-Za-z0-9]+)$", parsed.path)
             if not m:
                 return self._send(404, {"ok": False, "error": "not found"})
+            data = self._body()
+            if data is None:
+                return
             task = backend.get_task(m.group(1))
             if not task:
                 return self._send(404, {"ok": False,
@@ -759,7 +822,6 @@ def make_handler(backend: Backend):
                 else device["id"]
             if not self._nonce_ok(identity):
                 return
-            data = self._body()
             result = backend.update_task(
                 m.group(1), str(data.get("status", "")),
                 data.get("result") if isinstance(data.get("result"), dict)

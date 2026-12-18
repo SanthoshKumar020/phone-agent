@@ -109,14 +109,31 @@ object AppLauncher {
         }
     }
 
+    /**
+     * Package for a spoken name from the known table, or null.
+     * Exact alias first; fuzzy only with real evidence: the spoken
+     * name contains a known key ("whatsapp app"), or is a >= 4-char
+     * prefix of one ("whats"). The old any-substring rule launched
+     * WhatsApp for "" / "a", Instagram for "in" and GPay for "pay"
+     * (first table entry merely containing the fragment).
+     */
+    fun knownMatch(spokenName: String): String? {
+        val name = spokenName.lowercase().trim()
+        if (name.isEmpty()) return null
+        known[name]?.let { return it }
+        if (name.length < 3) return null
+        known.entries.firstOrNull { name.contains(it.key) }?.let { return it.value }
+        if (name.length < 4) return null
+        return known.entries.firstOrNull { it.key.startsWith(name) }?.value
+    }
+
     /** Open an app by spoken name. Returns true if something was launched. */
     fun openApp(ctx: Context, spokenName: String): Boolean {
         val name = spokenName.lowercase().trim()
+        if (name.isEmpty()) return false
         known[name]?.let { if (launchByPackage(ctx, it)) return true }
-        known.entries.firstOrNull { name.contains(it.key) || it.key.contains(name) }?.let {
-            if (launchByPackage(ctx, it.value)) return true
-        }
-        // Search installed launcher apps by label (fuzzy: contains / startsWith).
+        // Exact installed-label match beats fuzzy known matching, so
+        // "whatsapp business" opens WhatsApp Business, not WhatsApp.
         val pm = ctx.packageManager
         val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = try {
@@ -128,17 +145,36 @@ object AppLauncher {
             val label = info.loadLabel(pm).toString().lowercase()
             val score = when {
                 label == name -> 100
+                name.length < 3 -> 0
                 label.startsWith(name) -> 80
-                name.startsWith(label) -> 70
+                name.startsWith(label) && label.length >= 3 -> 70
                 label.contains(name) -> 60
-                name.contains(label) -> 50
+                name.contains(label) && label.length >= 3 -> 50
                 else -> 0
             }
             Triple(score, label, info.activityInfo.packageName)
         }.filter { it.first > 0 }.sortedByDescending { it.first }
 
+        scored.firstOrNull { it.first == 100 }?.let { exact ->
+            LogBus.log("App match '$spokenName' -> ${exact.second} (${exact.third})")
+            return launchByPackage(ctx, exact.third)
+        }
+        knownMatch(name)?.let { if (launchByPackage(ctx, it)) return true }
         val best = scored.firstOrNull() ?: run {
             LogBus.log("App not found: $spokenName")
+            return false
+        }
+        // Tied fuzzy label matches across packages: launching the
+        // first is a guess (could be a payment app). Refuse; the
+        // caller offers choices instead.
+        val tied = scored.filter {
+            it.first == best.first && it.third != best.third
+        }
+        if (tied.isNotEmpty()) {
+            LogBus.log(
+                "App '$spokenName' ambiguous: ${best.second} vs " +
+                    tied.joinToString { it.second }
+            )
             return false
         }
         LogBus.log("App match '$spokenName' -> ${best.second} (${best.third})")

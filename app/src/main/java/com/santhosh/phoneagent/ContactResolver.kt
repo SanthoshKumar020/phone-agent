@@ -60,8 +60,11 @@ object ContactResolver {
             .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-        val tokens = cleaned.split(" ").filter { it.isNotEmpty() && it !in honorifics }
-        return tokens.joinToString(" ")
+        val allTokens = cleaned.split(" ").filter { it.isNotEmpty() }
+        val tokens = allTokens.filter { it !in honorifics }
+        // A contact actually named "Anna"/"Machi" must stay reachable:
+        // stripping honorifics may never erase the whole name.
+        return (tokens.ifEmpty { allTokens }).joinToString(" ")
     }
 
     /**
@@ -170,7 +173,10 @@ object ContactResolver {
             best = max(best, if (singleTokenMatch) avg * 0.94 else avg * 0.99)
         }
 
-        if (n.startsWith(q) || q.startsWith(n)) reasonBoost = 0.90
+        // Prefix boost only for a real prefix (>= 3 chars): a truncated
+        // "A"/"Ar" from STT must ASK, never AUTO-pick the sole Ar* name.
+        if (min(q.length, n.length) >= 3 &&
+            (n.startsWith(q) || q.startsWith(n))) reasonBoost = 0.90
         return min(1.0, max(best, reasonBoost))
     }
 
@@ -187,15 +193,25 @@ object ContactResolver {
         }
     }
 
+    /** Last-10-digits phone key: +91 98765… and 98765… are one number. */
+    fun phoneKey(phone: String?): String =
+        phone?.filter { it.isDigit() }?.takeLast(10).orEmpty()
+
     /** Rank [candidates] for [query], best first, capped at [limit]. */
     fun rank(
         query: String,
         candidates: List<ContactCandidate>,
         limit: Int = 5
     ): List<ScoredContact> {
-        val seen = HashSet<Long>()
+        // Dedup by contact + number, not contact alone: dropping a
+        // second number here silently auto-picks whichever number the
+        // cursor happened to return first.
+        val seen = HashSet<String>()
         return candidates
-            .filter { it.displayName.isNotBlank() && seen.add(it.id) }
+            .filter {
+                it.displayName.isNotBlank() &&
+                    seen.add("${it.id}|${phoneKey(it.phone)}")
+            }
             .map { c ->
                 val s = score(query, c.displayName)
                 ScoredContact(c, s, reasonFor(query, c.displayName, s))
@@ -217,13 +233,22 @@ object ContactResolver {
         val best = ranked.firstOrNull()
             ?: return Resolution(Decision.NONE, null, emptyList())
         if (best.score < 0.62) return Resolution(Decision.NONE, best, ranked)
-        val second = ranked.getOrNull(1)
+        // Margin is measured against the best OTHER person; extra
+        // numbers of the same contact are handled separately below.
+        val second = ranked.firstOrNull { it.candidate.id != best.candidate.id }
         val sameNameTie = second != null &&
-            normalize(second.candidate.displayName) == normalize(best.candidate.displayName) &&
-            second.candidate.id != best.candidate.id
+            normalize(second.candidate.displayName) == normalize(best.candidate.displayName)
+        // Same contact, two genuinely different numbers: which number
+        // to call/message is the user's call, never cursor order.
+        val multiNumber = ranked.any {
+            it.candidate.id == best.candidate.id &&
+                phoneKey(it.candidate.phone).isNotEmpty() &&
+                phoneKey(it.candidate.phone) != phoneKey(best.candidate.phone)
+        }
         val clearMargin = second == null || second.score < 0.70 ||
             best.score - second.score >= 0.08
-        return if (best.score >= 0.86 && clearMargin && !sameNameTie) {
+        return if (best.score >= 0.86 && clearMargin && !sameNameTie &&
+            !multiNumber) {
             Resolution(Decision.AUTO, best, ranked)
         } else {
             Resolution(Decision.ASK, best, ranked)

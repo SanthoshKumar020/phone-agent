@@ -56,6 +56,7 @@ class OverlayService : Service() {
     private lateinit var engine: AgentEngine
 
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var destroyed = false
     @Volatile private var explicitStatusUntilMs = 0L
     @Volatile private var pollOwnsPill = false
     @Volatile private var hiddenForCapture = false
@@ -77,18 +78,20 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         main.removeCallbacksAndMessages(null)
         removeView(bubble); bubble = null
         removeView(confirmPanel); confirmPanel = null
         removeView(statusPill); statusPill = null; statusText = null
         removeView(annotationView); annotationView = null
-        voice.shutdown()
+        // lateinit-safe: onCreate may have failed before voice init.
+        if (::voice.isInitialized) try { voice.shutdown() } catch (_: Exception) {}
         if (instance === this) instance = null
         super.onDestroy()
     }
 
     private fun removeView(v: View?) {
-        if (v != null) try { wm.removeView(v) } catch (_: Exception) {}
+        if (v != null && ::wm.isInitialized) try { wm.removeView(v) } catch (_: Exception) {}
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -173,11 +176,15 @@ class OverlayService : Service() {
     }
 
     fun listenOnce() {
+        if (destroyed) return
         setBubble("👂")
         showStatus("👂 Sollu machi…", autoHideMs = 15000)
         voice.speak("Sollu machi")
         // Small delay so TTS does not get picked up by the mic.
-        bubble?.postDelayed({
+        // main handler, not bubble?.postDelayed: with no bubble
+        // (overlay permission missing) the listen silently never ran.
+        main.postDelayed({
+            if (destroyed) return@postDelayed
             voice.listen(
                 onResult = { heard ->
                     setBubble("⚙️")
@@ -254,7 +261,9 @@ class OverlayService : Service() {
     /** Show what the agent is doing; auto-hides after [autoHideMs]. */
     fun showStatus(text: String, autoHideMs: Long = 12000) {
         main.post {
-            if (!ensureStatusPill()) return@post
+            // Posted before destroy, executed after: adding a window
+            // from a dead service leaks / BadToken-crashes.
+            if (destroyed || !ensureStatusPill()) return@post
             explicitStatusUntilMs = System.currentTimeMillis() + autoHideMs
             pollOwnsPill = false
             statusText?.text = text
@@ -411,7 +420,7 @@ class OverlayService : Service() {
 
     private fun showBoxes(boxes: List<AnnotationBox>, durationMs: Long) {
         main.post {
-            if (!ensureAnnotationView()) return@post
+            if (destroyed || !ensureAnnotationView()) return@post
             annotationView?.boxes = boxes
             if (!hiddenForCapture) annotationView?.visibility = View.VISIBLE
             main.removeCallbacks(clearAnnotationRunnable)
@@ -450,6 +459,7 @@ class OverlayService : Service() {
      */
     fun hideForCapture(onHidden: () -> Unit) {
         main.post {
+            if (destroyed) { onHidden(); return@post }
             hiddenForCapture = true
             annotationView?.visibility = View.GONE
             statusPill?.visibility = View.GONE
@@ -472,6 +482,20 @@ class OverlayService : Service() {
     // ------------------------------------------------------------ confirm
 
     private fun showConfirm(question: String, onChoice: (Boolean) -> Unit) {
+        // Window/view work is main-thread only, whatever thread the
+        // engine asked from. Destroyed service answers "no" — a
+        // confirmation must never default to yes.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { showConfirm(question, onChoice) }
+            return
+        }
+        if (destroyed) { onChoice(false); return }
+        var answered = false
+        fun answer(v: Boolean) {
+            if (answered) return
+            answered = true
+            onChoice(v)
+        }
         removeView(confirmPanel)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -500,7 +524,7 @@ class OverlayService : Service() {
             }
             setOnClickListener {
                 removeView(confirmPanel); confirmPanel = null
-                onChoice(value)
+                answer(value)
             }
         }
         row.addView(choiceButton("✓ Aama", "#2E9260", true).apply {
@@ -517,11 +541,17 @@ class OverlayService : Service() {
         confirmPanel = panel
         try { wm.addView(panel, params) } catch (e: Exception) {
             LogBus.log("Confirm panel failed: ${e.message}")
-            onChoice(false)
+            confirmPanel = null
+            answer(false)
+            return
         }
-        // Auto-dismiss after 30s (engine also times out as "no").
+        // Auto-dismiss after 30s as "no" (engine also times out as
+        // "no"; first answer wins either way, never auto-yes).
         panel.postDelayed({
-            if (confirmPanel === panel) { removeView(panel); confirmPanel = null }
+            if (confirmPanel === panel) {
+                removeView(panel); confirmPanel = null
+                answer(false)
+            }
         }, 31000)
     }
 

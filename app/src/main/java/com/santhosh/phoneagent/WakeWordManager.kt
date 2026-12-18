@@ -175,6 +175,8 @@ class SpeechRecognizerWakeEngine(
     private var onWake: ((WakeEvent) -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private var consecutiveErrors = 0
+    /** Bumped on every start/stop/fire; stale delayed loop()s drop out. */
+    @Volatile private var generation = 0L
 
     override fun availability(ctx: Context): WakeAvailability =
         if (SpeechRecognizer.isRecognitionAvailable(ctx)) {
@@ -187,11 +189,13 @@ class SpeechRecognizerWakeEngine(
     override fun start(onWake: (WakeEvent) -> Unit) {
         this.onWake = onWake
         desired = true
+        consecutiveErrors = 0
         if (!isActive) loop()
     }
 
     override fun stop() {
         desired = false
+        generation++ // invalidate any delayed loop() already queued
         isActive = false
         voice.stopWakeListening()
     }
@@ -199,26 +203,33 @@ class SpeechRecognizerWakeEngine(
     private fun fire(heard: String): Boolean {
         val trailing = WakePhrase.extract(heard) ?: return false
         desired = false
+        generation++
         isActive = false
         voice.stopWakeListening()
         LogBus.log("Wake[$id]: \"$heard\" -> cmd=\"$trailing\"")
-        onWake?.invoke(WakeEvent("hey machi", trailing, id))
+        // A throwing wake callback must not crash the recognizer
+        // callback; wake is already stopped either way.
+        try { onWake?.invoke(WakeEvent("hey machi", trailing, id)) }
+        catch (e: Exception) { LogBus.log("Wake callback failed: ${e.message}") }
         return true
     }
 
     private fun loop() {
         if (!desired) { isActive = false; return }
         isActive = true
+        val gen = generation
         voice.listenWake(
-            onPartial = { p -> if (desired) fire(p) },
+            onPartial = { p -> if (desired && gen == generation) fire(p) },
             onResult = { heard ->
                 consecutiveErrors = 0
-                if (desired && !fire(heard)) {
-                    main.postDelayed({ loop() }, 250)
+                if (desired && gen == generation && !fire(heard)) {
+                    // Stop+start inside the delay must not let this
+                    // stale loop preempt the fresh wake session.
+                    main.postDelayed({ if (gen == generation) loop() }, 250)
                 }
             },
             onError = { msg ->
-                if (!desired) { isActive = false; return@listenWake }
+                if (!desired || gen != generation) { isActive = false; return@listenWake }
                 consecutiveErrors++
                 // Network errors in standby are expected offline;
                 // back off instead of hammering the recognizer.
@@ -231,7 +242,7 @@ class SpeechRecognizerWakeEngine(
                 if (consecutiveErrors == 1 || consecutiveErrors % 10 == 0) {
                     LogBus.log("Wake[$id] standby error x$consecutiveErrors: $msg (retry ${delay}ms)")
                 }
-                main.postDelayed({ loop() }, delay)
+                main.postDelayed({ if (gen == generation) loop() }, delay)
             },
             onPreempted = {
                 // Command/TTS took the mic. Stay desired; WakeWordManager
@@ -267,6 +278,8 @@ class WakeWordManager(
     @Volatile private var activeEngine: WakeEngine? = null
     @Volatile private var desiredRunning = false
     private val main = Handler(Looper.getMainLooper())
+    /** Our MachiMic.onFreed hook, so stop() clears only our own. */
+    private var freedCallback: (() -> Unit)? = null
 
     val activeEngineId: String get() = activeEngine?.id ?: "none"
 
@@ -303,11 +316,13 @@ class WakeWordManager(
     fun start() {
         desiredRunning = true
         // Resume after mic frees (command/TTS preempted the wake loop).
-        MachiMic.fsm.onFreed = {
+        val cb: () -> Unit = {
             if (desiredRunning && activeEngine?.isActive != true) {
                 main.postDelayed({ if (desiredRunning) startEngine() }, 400)
             }
         }
+        freedCallback = cb
+        MachiMic.fsm.onFreed = cb
         startEngine()
     }
 
@@ -341,6 +356,11 @@ class WakeWordManager(
 
     override fun stop() {
         desiredRunning = false
+        // Clear the global onFreed hook only if it is still ours —
+        // a newer service's manager may already have replaced it,
+        // and clearing theirs would silently kill wake resume.
+        if (MachiMic.fsm.onFreed === freedCallback) MachiMic.fsm.onFreed = null
+        freedCallback = null
         activeEngine?.stop()
         lastStatus = "Wake: stopped"
     }

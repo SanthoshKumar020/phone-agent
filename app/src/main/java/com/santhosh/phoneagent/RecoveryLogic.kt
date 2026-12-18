@@ -54,6 +54,9 @@ object RecoveryLogic {
 
     const val MAX_CHAT_ATTEMPTS = 3
 
+    /** Chat title sits in the toolbar; exact name below this is a bubble. */
+    const val TITLE_BAND_MAX_TOP = 360
+
     private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
     private val WHITESPACE = Regex("\\s+")
 
@@ -118,6 +121,29 @@ object RecoveryLogic {
             }.thenByDescending { it.clickable }
                 .thenByDescending { it.area }
         )
+    }
+
+    /**
+     * How many distinct row bands [candidates] (from
+     * [rankChatRowCandidates]) span. A row and its title share a band;
+     * two exact-name rows (two people called Arun, or a duplicated
+     * section) form two bands. >1 means the exact name is ambiguous
+     * on screen: the caller must ask / fail safe, never tap the
+     * first and hope — that is how a message reaches the wrong Arun.
+     */
+    fun distinctExactRowBands(candidates: List<ScreenNode>): Int {
+        if (candidates.isEmpty()) return 0
+        val sorted = candidates.sortedBy { it.centerY }
+        var bands = 1
+        var bandCenter = sorted.first().centerY
+        for (node in sorted.drop(1)) {
+            val tolerance = max(90, min(node.height, 160))
+            if (node.centerY - bandCenter > tolerance) {
+                bands++
+                bandCenter = node.centerY
+            }
+        }
+        return bands
     }
 
     /**
@@ -232,11 +258,22 @@ object RecoveryLogic {
         val contactVisible = q.isNotEmpty() && nodes.any {
             !it.editable && (it.normLabel == q || it.normDesc == q)
         }
+        // CHAT_OPEN requires the contact's exact name in the title
+        // band (top of screen). A message box alone only proves SOME
+        // chat is open: WhatsApp left open in Priya's chat must never
+        // classify as Arun's chat, or the draft is typed (and, after
+        // a confirmation naming Arun, sent) to the wrong person. An
+        // exact name lower down is just a message bubble. Wrong /
+        // variant-title chats fall through to UNKNOWN, whose recovery
+        // is Back to the chat list and search — fail safe, never guess.
+        val titleVisible = q.isNotEmpty() && nodes.any {
+            !it.editable && it.top in 0..TITLE_BAND_MAX_TOP &&
+                (it.normLabel == q || it.normDesc == q)
+        }
         val messageBox = nodes.any { isMessageBox(it) }
-        if (messageBox && contactVisible) return WhatsAppScreen.CHAT_OPEN
+        if (messageBox && titleVisible) return WhatsAppScreen.CHAT_OPEN
         if (messageBox && !nodes.any { isSearchBox(it) }) {
-            // Inside some chat (title may be a group/number variant).
-            return WhatsAppScreen.CHAT_OPEN
+            return WhatsAppScreen.UNKNOWN
         }
         val popup = contactVisible &&
             (hasLargePhotoCard(nodes, screenWidth) ||

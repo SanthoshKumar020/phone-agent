@@ -8,12 +8,19 @@ object LogBus {
     private val lines = mutableListOf<String>()
     var listener: ((String) -> Unit)? = null
 
-    @Synchronized
     fun log(msg: String) {
         val line = "[${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}] $msg"
-        lines.add(line)
-        if (lines.size > 200) lines.removeAt(0)
-        listener?.invoke(lines.joinToString("\n"))
+        val snapshot: String
+        synchronized(this) {
+            lines.add(line)
+            if (lines.size > 200) lines.removeAt(0)
+            snapshot = lines.joinToString("\n")
+        }
+        // Listener runs OUTSIDE the lock and exception-isolated: a
+        // slow/throwing UI listener must never block or crash the
+        // thread that was only trying to log (engine worker,
+        // recognizer callback). Regression: tests/Round2CrashTest.kt.
+        try { listener?.invoke(snapshot) } catch (_: Throwable) {}
     }
 
     @Synchronized
@@ -72,7 +79,7 @@ object PrivacyLog{
    while(a.length()>100)a.remove(0);sp(c).edit().putString("events",a.toString()).apply()}catch(_:Exception){}}
  fun events(c:Context):List<String>{return try{val a=org.json.JSONArray(sp(c).getString("events","[]"))
    (0 until a.length()).map{val o=a.optJSONObject(it);val t=java.text.SimpleDateFormat("d MMM h:mm a",java.util.Locale.ENGLISH).format(java.util.Date(o?.optLong("at")?:0))
-   "$t — ${o?.optString("what")} → ${o?.optString("dest")}"}}catch(_:Exception){emptyList()}}
+   "$t — ${o?.optString("what").orEmpty()} → ${o?.optString("dest").orEmpty()}"}}catch(_:Exception){emptyList()}}
  fun clear(c:Context)=sp(c).edit().clear().apply()
  fun summary(c:Context):String{val e=events(c);return if(e.isEmpty())
    "Privacy machi: innum edhuvum veliya pogala. Local commands phone laye dhaan."

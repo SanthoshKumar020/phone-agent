@@ -103,6 +103,7 @@ INTENT_SCOPES: dict[str, set[str]] = {
     "organize_downloads": {"files", "control"},
 }
 MAX_BODY_BYTES = 64 * 1024
+REQUEST_TIMEOUT_SECONDS = 15       # socket timeout: no hung threads
 NONCE_WINDOW_SECONDS = 120         # timestamp skew / replay window
 CONFIRM_TOKEN_TTL_SECONDS = 120    # one-time confirm token lifetime
 MAX_CLIPBOARD_CHARS = 20_000
@@ -253,7 +254,13 @@ class TokenStore:
         self._devices: dict[str, dict] = {}
         if path and path.exists():
             try:
-                self._devices = json.loads(path.read_text(encoding="utf-8"))
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                # A corrupt/hand-edited file must not crash pairing:
+                # anything but {device_id: record-dict} starts empty.
+                self._devices = {
+                    k: v for k, v in loaded.items()
+                    if isinstance(v, dict)} \
+                    if isinstance(loaded, dict) else {}
             except Exception:
                 self._devices = {}
 
@@ -1362,32 +1369,77 @@ class Agent:
 def make_handler(agent: Agent):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MachiAgent/1.0"
+        # A client that stalls mid-headers/body must not pin a thread
+        # forever (slowloris on the LAN).
+        timeout = REQUEST_TIMEOUT_SECONDS
 
         def log_message(self, fmt, *args):  # keep console quiet-ish
             sys.stderr.write("[machi-agent] " + (fmt % args) + "\n")
 
+        def handle_one_request(self):
+            self._response_sent = False
+            try:
+                super().handle_one_request()
+            except TimeoutError:
+                self.close_connection = True  # stalled client: just drop
+            except Exception:
+                # Never drop the connection silently on a handler bug:
+                # JSON 500 if nothing was sent yet, then close.
+                self.close_connection = True
+                if not getattr(self, "_response_sent", False):
+                    try:
+                        self._send(500, {"ok": False,
+                                         "error": "internal error"})
+                    except Exception:
+                        pass
+
         # -- plumbing ------------------------------------------------------
         def _send(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode("utf-8")
+            self._response_sent = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _body(self) -> dict:
+        def _body(self) -> dict | None:
+            """Parsed JSON object, or None after sending 400/413.
+
+            Malformed/oversized bodies are rejected here so they are
+            never mistaken for an empty request (which used to burn
+            pairing attempts downstream)."""
+            if self.headers.get("Transfer-Encoding"):
+                self._send(400, {"ok": False,
+                                 "error": "chunked bodies not supported"})
+                return None
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                return {}  # malformed header: empty body, JSON error upstream
-            if length < 0 or length > MAX_BODY_BYTES:
-                return {}
+                self._send(400, {"ok": False,
+                                 "error": "bad Content-Length"})
+                return None
+            if length < 0:
+                self._send(400, {"ok": False,
+                                 "error": "bad Content-Length"})
+                return None
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True  # body left unread
+                self._send(413, {"ok": False,
+                                 "error": "body too large"})
+                return None
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 data = json.loads(raw or b"{}")
-                return data if isinstance(data, dict) else {}
             except Exception:
-                return {}
+                self._send(400, {"ok": False,
+                                 "error": "body must be valid JSON"})
+                return None
+            if not isinstance(data, dict):
+                self._send(400, {"ok": False,
+                                 "error": "body must be a JSON object"})
+                return None
+            return data
 
         def _authed_device(self) -> str | None:
             header = self.headers.get("Authorization", "")
@@ -1491,6 +1543,8 @@ def make_handler(agent: Agent):
         def do_POST(self):
             parsed = urlparse(self.path)
             data = self._body()
+            if data is None:
+                return
             if parsed.path == "/pair":
                 result = agent.pair(
                     str(data.get("code", "")),

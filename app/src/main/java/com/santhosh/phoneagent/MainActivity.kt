@@ -25,6 +25,8 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var voice: VoiceManager
     private lateinit var engine: AgentEngine
+    /** Our LogBus listener, so onDestroy clears only our own. */
+    private var logListener: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,16 +38,24 @@ class MainActivity : Activity() {
                 // Engine was created with this callback only for in-app use;
                 // overlay service has its own engine for bubble commands.
             }
-            android.app.AlertDialog.Builder(this)
-                .setTitle("Confirm pannu machi")
-                .setMessage(question)
-                .setPositiveButton("✓ Aama") { _, _ -> onChoice(true) }
-                .setNegativeButton("✕ Vendaam") { _, _ -> onChoice(false) }
-                .setCancelable(false)
-                .show()
+            // Engine asks async; if the user already left/finished
+            // this activity, showing a dialog BadToken-crashes.
+            // Answer "no" instead — confirmation never defaults yes.
+            if (isFinishing || isDestroyed) { onChoice(false); return@AgentEngine }
+            try {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Confirm pannu machi")
+                    .setMessage(question)
+                    .setPositiveButton("✓ Aama") { _, _ -> onChoice(true) }
+                    .setNegativeButton("✕ Vendaam") { _, _ -> onChoice(false) }
+                    .setCancelable(false)
+                    .show()
+            } catch (_: Exception) { onChoice(false) }
         }
         buildUi()
-        LogBus.listener = { text -> runOnUiThread { logView.text = text } }
+        val listener: (String) -> Unit = { text -> runOnUiThread { logView.text = text } }
+        logListener = listener
+        LogBus.listener = listener
         logView.text = LogBus.all()
     }
 
@@ -55,8 +65,12 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        LogBus.listener = null
-        voice.shutdown()
+        // Rotation: old onDestroy can run after the new activity
+        // installed its listener — clear only if it is still ours.
+        if (LogBus.listener === logListener) LogBus.listener = null
+        logListener = null
+        if (::engine.isInitialized) try { engine.stop() } catch (_: Exception) {}
+        if (::voice.isInitialized) try { voice.shutdown() } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -114,7 +128,19 @@ class MainActivity : Activity() {
             )
         })
         root.addView(bigButton("▶ Start MACHI (Hey Machi)") {
-            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.POST_NOTIFICATIONS,android.Manifest.permission.CALL_PHONE,android.Manifest.permission.READ_CONTACTS),2); startForegroundService(Intent(this,MachiService::class.java)); Toast.makeText(this,"MACHI standby. Hey Machi sollu!",Toast.LENGTH_LONG).show()
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.POST_NOTIFICATIONS,android.Manifest.permission.CALL_PHONE,android.Manifest.permission.READ_CONTACTS),2)
+            // Permission grant is async: starting the mic-type FGS
+            // before RECORD_AUDIO is granted throws on Android 14+.
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this,"Mic permission kodu machi, apram marupadiyum Start tap pannu",Toast.LENGTH_LONG).show()
+                return@bigButton
+            }
+            try {
+                startForegroundService(Intent(this,MachiService::class.java))
+                Toast.makeText(this,"MACHI standby. Hey Machi sollu!",Toast.LENGTH_LONG).show()
+            } catch (e: Exception) {
+                Toast.makeText(this,"MACHI start aagala: ${e.message}",Toast.LENGTH_LONG).show()
+            }
         })
         root.addView(bigButton("🎤 Ippo pesu (test command)") {
             voice.speak("Sollu machi")

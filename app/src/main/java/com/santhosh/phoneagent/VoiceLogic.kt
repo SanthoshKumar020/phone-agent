@@ -157,10 +157,15 @@ object BargeInDetector {
     private val strong = listOf(
         "machi stop", "stop machi", "machi vendam", "vendam machi",
         "machi vendaam", "vendaam machi", "machi niruthu", "niruthu machi",
+        "machi illa", "illa machi",
         "மச்சி நிறுத்து", "நிறுத்து மச்சி"
     )
     private val bare = setOf(
         "stop", "vendam", "vendaam", "niruthu", "niruthidu", "cancel",
+        // "illa"/"don't" as the whole partial = no. Echo guard below
+        // still protects us: the confirm prompt itself says "illa",
+        // and hearing ourselves say it must not cancel ourselves.
+        "illa", "don t", "dont", "never mind",
         "வேண்டாம்", "நிறுத்து"
     )
 
@@ -203,23 +208,69 @@ object EarlyCommit {
         Regex("^(machi )?(screen la enna irukku|read screen|enna irukku screen la)$"),
         Regex("^(machi )?(torch|flashlight) (on|off)( pannu)?$"),
         Regex("^(machi )?(music pause|pause pannu|next song|previous song|music play|volume up|volume down)$"),
-        Regex("^(machi )?(battery evlo irukku|phone status|time enna|date enna)$"),
-        // Closed open-app forms. App name = 1–3 words, no slot verbs.
-        Regex("^(machi )?[a-z0-9 ]{2,30} (open|launch) pannu$"),
-        Regex("^(machi )?(open|launch) [a-z0-9 ]{2,30}$")
+        Regex("^(machi )?(battery evlo irukku|phone status|time enna|date enna)$")
     )
     private val slotMarkers = listOf(
-        "whatsapp", "zomato", "chatgpt", "chat gpt", "type ", "ezhudhu",
-        "search", "google la", "share ", "call pannu", "remind", "timer",
-        " ku ", "message", "order", "kelu", "routine", "laptop", "remember"
+        "whatsapp", "whats app", "zomato", "chatgpt", "chat gpt", "type ",
+        "ezhudhu", "search", "google la", "share ", "call pannu", "remind",
+        "timer", " ku ", "message", "order", "kelu", "routine", "laptop",
+        "remember"
     )
+    /**
+     * Tokens that must never ride along in an early commit:
+     * negation ("illa youtube open pannu" = do NOT open), confirmation
+     * words ("seri youtube open pannu" heard by a confirmation listen
+     * would read as yes to a pending send/order/call), dangerous verbs
+     * smuggled into the app-name slot ("open gmail and delete"), and
+     * multi-step joiners (the rest of the sentence is still coming).
+     */
+    private val rejectTokens = setOf(
+        "illa", "no", "not", "never", "don't", "dont", "vendam", "vendaam",
+        "cancel", "seri", "sari", "ok", "okay", "aama", "aamaa", "yes",
+        "send", "anupu", "anuppu", "pay", "delete", "call", "buy",
+        "remove", "uninstall", "install", "transfer", "follow",
+        "unfollow", "subscribe", "unsubscribe", "like", "share",
+        "and", "apram", "then", "aduthu"
+    )
+    /**
+     * Open-app early-commits only for a known app name, exactly.
+     * WhatsApp/Zomato/ChatGPT/payment apps are deliberately absent:
+     * their utterances carry slots, so they wait for the final
+     * transcript. An unknown app also waits — the final parse still
+     * opens it, just without the speed shortcut.
+     */
+    private val knownApps = setOf(
+        "youtube", "you tube", "yt", "instagram", "insta", "ig",
+        "chrome", "google chrome", "browser", "spotify", "telegram",
+        "swiggy", "amazon", "flipkart", "linkedin", "gmail", "maps",
+        "google maps", "notes", "note", "keep", "settings", "camera",
+        "gallery", "photos", "phone", "messages", "clock", "calculator",
+        "calendar", "drive", "files", "play store", "contacts"
+    )
+
+    private fun isKnownAppOpen(p: String): Boolean {
+        val body = p.removePrefix("machi ")
+        for (verb in listOf("open", "launch")) {
+            if (body.startsWith("$verb ") &&
+                body.removePrefix("$verb ") in knownApps
+            ) return true
+            if (body.endsWith(" $verb pannu") &&
+                body.removeSuffix(" $verb pannu") in knownApps
+            ) return true
+        }
+        return false
+    }
 
     /** True if [partial] is a complete whitelist command. */
     fun isComplete(partial: String): Boolean {
         val p = VoiceText.norm(partial)
         if (p.length < 3) return false
         if (slotMarkers.any { p.contains(it) }) return false
-        return completePatterns.any { it.matches(p) }
+        // Exact stop forms commit immediately (rejectTokens below
+        // would otherwise block "cancel pannu" / "vendam").
+        if (completePatterns[2].matches(p)) return true
+        if (p.split(" ").any { it in rejectTokens }) return false
+        return completePatterns.any { it.matches(p) } || isKnownAppOpen(p)
     }
 }
 
