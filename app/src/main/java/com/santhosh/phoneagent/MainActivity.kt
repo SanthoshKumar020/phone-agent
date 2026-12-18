@@ -69,6 +69,8 @@ class MainActivity : Activity() {
             appendLine("${if (mic) "✓" else "✕"} 1. Mic permission")
             appendLine("${if (acc) "✓" else "✕"} 2. Accessibility (tap/type control)")
             appendLine("State: ${MachiStatus.state}  Last: ${MachiStatus.lastCommand}")
+            appendLine(WakeWordManager.statusLine(this@MainActivity))
+            appendLine("Mic: ${MachiMic.fsm.state} (${MachiMic.fsm.owner})")
             appendLine()
             append("Health: "+HealthCheck.items(this@MainActivity).count{it.ok}+"/"+HealthCheck.items(this@MainActivity).size+" ok. Start MACHI, apram Hey Machi sollu.")
         }

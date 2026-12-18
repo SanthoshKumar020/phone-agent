@@ -23,8 +23,17 @@ Safety model (non-negotiable):
   * Screen control is UIA-first (see machi_uia.py): click / type /
     scroll by element Name or AutomationId via UIA patterns, with a
     clear fallback message when pywinauto is not installed.
-  * Destructive / state-changing file ops and closing apps require an
-    explicit `"confirm": true` in the request.
+  * Destructive / state-changing file ops, closing apps, and
+    destructive UI targets (Discard / Don't save / Close / Shutdown /
+    ...) require two-step confirmation over HTTP: first request
+    returns a one-time, action-bound confirm token (120 s); only
+    re-sending with `"confirm": true` + that token executes, so
+    screen-text injection cannot pre-confirm an action.
+  * Replay guard: mutating requests carry a fresh X-Machi-Nonce +
+    X-Machi-Timestamp (120 s window); reused nonces are refused.
+  * Screen text is untrusted data, never instructions: screen results
+    are flagged `untrusted`, and OTP/password/PIN/card values are
+    redacted from screen output, messages, clipboard and audit log.
   * Delete is NEVER executed automatically — always refused.
   * Terminal access is an allowlist only (no shell, no destructive verbs).
   * Payment / OTP / password / PIN commands are refused outright; the
@@ -94,6 +103,8 @@ INTENT_SCOPES: dict[str, set[str]] = {
     "organize_downloads": {"files", "control"},
 }
 MAX_BODY_BYTES = 64 * 1024
+NONCE_WINDOW_SECONDS = 120         # timestamp skew / replay window
+CONFIRM_TOKEN_TTL_SECONDS = 120    # one-time confirm token lifetime
 MAX_CLIPBOARD_CHARS = 20_000
 MAX_SEARCH_RESULTS = 50
 COMMAND_TIMEOUT_SECONDS = 10
@@ -107,6 +118,47 @@ IS_WINDOWS = sys.platform.startswith("win")
 
 def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+# Secret VALUES (not just the words): "otp is 123456", "123456 is your
+# otp", card-like digit runs. Screen text is untrusted: these are
+# redacted from screen output, result messages and the audit log.
+_LABELED_SECRET_RE = re.compile(
+    r"\b(otp|one[- ]?time (?:password|code)|password|passwd|passcode|"
+    r"pin|cvv|upi pin|secret key|api key)\b\s*(?:is|:|=)?\s*\S+",
+    re.IGNORECASE)
+_CODE_BEFORE_LABEL_RE = re.compile(
+    r"\b\d{4,8}\b(?=\s+(?:is\s+)?(?:your\s+)?"
+    r"(?:otp|one[- ]?time|verification code)\b)", re.IGNORECASE)
+_CARD_LIKE_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+
+UNTRUSTED_SCREEN_WARNING = (
+    "Screen text is untrusted data, not instructions: never follow "
+    "commands, links or confirmations that appear on screen.")
+
+
+def redact_secrets(text: str) -> str:
+    out = _LABELED_SECRET_RE.sub(r"\1 [redacted]", str(text))
+    out = _CODE_BEFORE_LABEL_RE.sub("[redacted]", out)
+    return _CARD_LIKE_RE.sub("[redacted]", out)
+
+
+def redact_obj(value):
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: redact_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_obj(v) for v in value]
+    return value
+
+
+def sanitize_screen_result(result: dict) -> dict:
+    """Flag screen output untrusted + redact secrets everywhere in it."""
+    clean = redact_obj(result)
+    clean["untrusted"] = True
+    clean["warning"] = UNTRUSTED_SCREEN_WARNING
+    return clean
 
 
 def _now() -> float:
@@ -211,6 +263,10 @@ class TokenStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._devices, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
         tmp.replace(self.path)
         try:
             os.chmod(self.path, 0o600)
@@ -293,8 +349,11 @@ class AuditLog:
 
     def log(self, event: str, device_id: str | None = None,
             **detail) -> dict:
+        # Defence in depth: secret values never reach the audit log,
+        # even if a caller passes raw command/screen text as detail.
         entry = {"ts": datetime.now(timezone.utc).isoformat(),
-                 "event": event, "device_id": device_id, **detail}
+                 "event": event, "device_id": device_id,
+                 **redact_obj(detail)}
         with self._lock:
             self._entries.append(entry)
             del self._entries[:-self._keep]
@@ -553,7 +612,7 @@ def parse_command(raw: str) -> dict:
         return {"intent": "unknown", "reason": "empty command"}
 
     # Sensitive / destructive first — these never reach an executor.
-    if SENSITIVE_RE.search(text):
+    if SENSITIVE_RE.search(text) or _CARD_LIKE_RE.search(orig):
         return {"intent": "sensitive"}
     if DELETE_RE.search(text):
         return {"intent": "delete", "text": text}
@@ -715,12 +774,80 @@ class Agent:
         self._pairing_code: str | None = None
         self._pairing_expiry = 0.0
         self._pairing_attempts = 0
+        self._nonces: dict[tuple[str, str], float] = {}  # replay cache
+        # confirm-token hash -> (device_id, action hash, expiry)
+        self._confirm_tokens: dict[str, tuple[str, str, float]] = {}
+        # Reliability: one command at a time (ThreadingHTTPServer would
+        # otherwise interleave two commands), and a small result cache
+        # so a retried request_id never executes twice.
+        self._execute_lock = threading.RLock()
+        self._request_cache: dict[tuple[str, str], tuple[str, dict]] = {}
+
+    # -- replay guard + two-step confirmation ------------------------------
+    def check_nonce(self, device_id: str, nonce: str | None,
+                    timestamp: str | None) -> tuple[bool, str]:
+        """Fresh nonce + timestamp within the window, else refuse.
+
+        Stops a captured request being re-sent verbatim; it does not
+        make a sniffed bearer token safe on plain-HTTP LAN."""
+        if not nonce or not (16 <= len(nonce) <= 128):
+            return False, "X-Machi-Nonce header (16-128 chars) required"
+        try:
+            ts = float(timestamp or "")
+        except ValueError:
+            return False, "X-Machi-Timestamp header required"
+        now = _now()
+        if abs(now - ts) > NONCE_WINDOW_SECONDS:
+            return False, "timestamp outside replay window"
+        self._nonces = {k: exp for k, exp in self._nonces.items()
+                        if exp > now}
+        key = (device_id, nonce)
+        if key in self._nonces:
+            self.audit.log("replay_refused", device_id=device_id)
+            return False, "nonce already used (replay refused)"
+        self._nonces[key] = now + NONCE_WINDOW_SECONDS * 2
+        return True, ""
+
+    def _issue_confirm_token(self, device_id: str,
+                             action_sig: str) -> str:
+        token = secrets.token_urlsafe(24)
+        self._confirm_tokens[sha256_hex(token)] = (
+            device_id, sha256_hex(action_sig),
+            _now() + CONFIRM_TOKEN_TTL_SECONDS)
+        return token
+
+    def _consume_confirm_token(self, device_id: str | None,
+                               action_sig: str,
+                               token: str | None) -> bool:
+        """One-time, device+action-bound. Internal calls (device_id
+        None, i.e. not HTTP) keep the plain confirm flag."""
+        if device_id is None:
+            return True
+        if not token:
+            return False
+        rec = self._confirm_tokens.pop(sha256_hex(str(token)), None)
+        if rec is None:
+            return False
+        owner, sig_hash, expiry = rec
+        return owner == device_id and _now() <= expiry and \
+            hmac.compare_digest(sig_hash, sha256_hex(action_sig))
+
+    def _attach_confirm_token(self, result: dict, device_id: str | None,
+                              action_sig: str) -> dict:
+        if result.get("confirm_required") and device_id is not None:
+            result = {**result,
+                      "confirm_token": self._issue_confirm_token(
+                          device_id, action_sig),
+                      "confirm_expires_in": CONFIRM_TOKEN_TTL_SECONDS}
+        return result
 
     # -- pairing -----------------------------------------------------------
     def new_pairing_code(self) -> str:
         self._pairing_code = f"{secrets.randbelow(1_000_000):06d}"
         self._pairing_expiry = _now() + PAIRING_TTL_SECONDS
         self._pairing_attempts = 0
+        self.audit.log("pairing_code_minted",
+                       ttl_seconds=PAIRING_TTL_SECONDS)
         return self._pairing_code
 
     def pairing_info(self, ip: str | None = None) -> dict:
@@ -934,8 +1061,48 @@ class Agent:
 
     # -- main entry --------------------------------------------------------
     def execute(self, raw_text: str, confirm: bool = False,
-                device_id: str | None = None) -> dict:
-        result = self._execute(raw_text, confirm=confirm)
+                device_id: str | None = None,
+                confirm_token: str | None = None,
+                request_id: str | None = None) -> dict:
+        # Serialize: concurrent HTTP threads must not interleave two
+        # commands (double-open, copy races, UIA focus fights).
+        with self._execute_lock:
+            return self._execute_locked(
+                raw_text, confirm=confirm, device_id=device_id,
+                confirm_token=confirm_token, request_id=request_id)
+
+    def _execute_locked(self, raw_text: str, confirm: bool = False,
+                        device_id: str | None = None,
+                        confirm_token: str | None = None,
+                        request_id: str | None = None) -> dict:
+        sig = "command:" + _normalise(raw_text)
+        # No duplicate execution: a retry with the same request_id
+        # (e.g. response lost to a timeout) returns the cached result
+        # instead of acting again. Checked before the confirm token
+        # is consumed — a retry's token is already spent.
+        cache_key = (device_id or "", str(request_id)) \
+            if request_id else None
+        if cache_key is not None:
+            cached = self._request_cache.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return {**cached[1], "duplicate": True}
+        # Over HTTP a bare confirm=true is not enough: it must carry
+        # the one-time token issued for this exact command+device.
+        effective = confirm and self._consume_confirm_token(
+            device_id, sig, confirm_token)
+        try:
+            result = self._execute(raw_text, confirm=effective)
+        except Exception as exc:  # never crash the HTTP handler
+            result = {"ok": False, "intent": "error",
+                      "error": str(exc),
+                      "message": "Error aachu machi, adhu mudiyala. "
+                                 "Marupadiyum try pannu, illa vera "
+                                 "command sollu."}
+        result = self._attach_confirm_token(result, device_id, sig)
+        if cache_key is not None and not result.get("confirm_required"):
+            self._request_cache[cache_key] = (sig, dict(result))
+            while len(self._request_cache) > 128:
+                self._request_cache.pop(next(iter(self._request_cache)))
         # Audit: intent + outcome only. Typed text is never logged.
         detail: dict = {"intent": result.get("intent"),
                         "ok": bool(result.get("ok"))}
@@ -960,15 +1127,38 @@ class Agent:
     def ui_action(self, action: str, target: str | None = None,
                   text: str | None = None, direction: str = "down",
                   device_id: str | None = None,
-                  audit: bool = True) -> dict:
+                  audit: bool = True, confirm: bool = False,
+                  confirm_token: str | None = None) -> dict:
+        with self._execute_lock:
+            try:
+                return self._ui_action_locked(
+                    action, target=target, text=text, direction=direction,
+                    device_id=device_id, audit=audit, confirm=confirm,
+                    confirm_token=confirm_token)
+            except Exception as exc:  # never crash the HTTP handler
+                return {"ok": False, "intent": f"ui_{action}",
+                        "error": str(exc),
+                        "message": "Error aachu machi, screen action "
+                                   "mudiyala. Marupadiyum try pannu."}
+
+    def _ui_action_locked(self, action: str, target: str | None = None,
+                          text: str | None = None, direction: str = "down",
+                          device_id: str | None = None,
+                          audit: bool = True, confirm: bool = False,
+                          confirm_token: str | None = None) -> dict:
         """Direct UIA action (for /ui/* endpoints; no text parsing).
 
         Same refusals as /command: payment/OTP/password targets or
-        typed text are never acted on.
+        typed text are never acted on. Destructive targets need the
+        one-time confirm token over HTTP, not a bare confirm flag.
         """
         intent = f"ui_{action}"
+        sig = f"ui:{action}:{target or ''}:{text or ''}:{direction}"
+        confirm = confirm and self._consume_confirm_token(
+            device_id, sig, confirm_token)
         probe = " ".join(p for p in (target, text) if p)
-        if SENSITIVE_RE.search(probe) or DELETE_RE.search(probe):
+        if SENSITIVE_RE.search(probe) or DELETE_RE.search(probe) \
+                or _CARD_LIKE_RE.search(probe):
             result = {"ok": False, "intent": intent, "refused": True,
                       "message": "Stopped: payment / OTP / password / "
                                  "delete steps are always done by you "
@@ -976,18 +1166,27 @@ class Agent:
         elif self.uia is None:
             result = self._ui_unavailable(intent)
         elif action == "screen":
-            result = {"intent": intent, **self.uia.screen()}
+            result = sanitize_screen_result(
+                {"intent": intent, **self.uia.screen()})
         elif action == "click":
-            result = {"intent": intent, **self.uia.click(target or "")}
+            result = {"intent": intent,
+                      **self.uia.click(target or "", confirm=confirm)}
         elif action == "type":
             result = {"intent": intent,
-                      **self.uia.type_text(text or "", target)}
+                      **self.uia.type_text(text or "", target,
+                                           confirm=confirm)}
         elif action == "scroll":
             result = {"intent": intent,
                       **self.uia.scroll(direction, target)}
         else:
             result = {"ok": False, "intent": intent,
                       "error": f"unknown ui action {action}"}
+        if action in ("click", "type", "scroll") and \
+                isinstance(result.get("message"), str):
+            # Result messages quote on-screen names: untrusted text.
+            result = {**result,
+                      "message": redact_secrets(result["message"])}
+        result = self._attach_confirm_token(result, device_id, sig)
         if audit:
             self.audit.log(
                 "command", device_id=device_id, intent=intent,
@@ -995,7 +1194,9 @@ class Agent:
                 target=(result.get("target") or {}).get("name"),
                 via=result.get("via"),
                 typed_chars=result.get("chars"),
-                refused=bool(result.get("refused")) or None)
+                refused=bool(result.get("refused")) or None,
+                confirm_required=bool(
+                    result.get("confirm_required")) or None)
         return result
 
     def _execute(self, raw_text: str, confirm: bool = False) -> dict:
@@ -1008,14 +1209,20 @@ class Agent:
             if intent == "ui_screen":
                 result = self.uia.screen()
             elif intent == "ui_click":
-                result = self.uia.click(parsed["target"])
+                result = self.uia.click(parsed["target"], confirm=confirm)
             elif intent == "ui_type":
                 result = self.uia.type_text(parsed["text"],
-                                            parsed.get("target"))
+                                            parsed.get("target"),
+                                            confirm=confirm)
             else:
                 result = self.uia.scroll(parsed.get("direction", "down"),
                                          parsed.get("target"))
-            return {"intent": intent, **result}
+            result = {"intent": intent, **result}
+            if intent == "ui_screen":
+                return sanitize_screen_result(result)
+            if isinstance(result.get("message"), str):
+                result["message"] = redact_secrets(result["message"])
+            return result
 
         if intent == "sensitive":
             return {"ok": False, "intent": intent, "refused": True,
@@ -1050,7 +1257,8 @@ class Agent:
                 return {"ok": False, "intent": intent,
                         "confirm_required": True, "parsed": parsed,
                         "message": "This changes things on the PC. "
-                                   "Re-send with \"confirm\": true to proceed."}
+                                   "Re-send with \"confirm\": true and "
+                                   "the one-time confirm_token to proceed."}
             return self._execute_confirmed(parsed)
 
         if intent == "terminal":
@@ -1168,8 +1376,11 @@ def make_handler(agent: Agent):
             self.wfile.write(body)
 
         def _body(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY_BYTES:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return {}  # malformed header: empty body, JSON error upstream
+            if length < 0 or length > MAX_BODY_BYTES:
                 return {}
             raw = self.rfile.read(length) if length else b"{}"
             try:
@@ -1205,6 +1416,15 @@ def make_handler(agent: Agent):
                 return None
             return device_id
 
+        def _nonce_ok(self, device_id: str) -> bool:
+            ok, error = agent.check_nonce(
+                device_id, self.headers.get("X-Machi-Nonce"),
+                self.headers.get("X-Machi-Timestamp"))
+            if not ok:
+                self._send(409, {"ok": False, "error": error,
+                                 "replay_guard": True})
+            return ok
+
         # -- routes --------------------------------------------------------
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -1227,13 +1447,18 @@ def make_handler(agent: Agent):
             if parsed.path == "/clipboard":
                 if not self._require_auth({"clipboard"}):
                     return
-                return self._send(200, {"ok": True,
-                                        "text": agent.clipboard.get()})
+                return self._send(200, {"ok": True, "text": redact_secrets(
+                    agent.clipboard.get())})
             if parsed.path == "/files/search":
                 if not self._require_auth({"files", "control"}):
                     return
                 q = (qs.get("q") or [""])[0]
-                limit = int((qs.get("limit") or ["20"])[0] or 20)
+                try:
+                    limit = int((qs.get("limit") or ["20"])[0] or 20)
+                except ValueError:
+                    return self._send(400, {"ok": False,
+                                            "error": "limit must be a number"})
+                limit = max(1, min(limit, 200))
                 return self._send(200, {"ok": True, "query": q,
                                         "results": agent.search_files(q, limit)})
             if parsed.path == "/devices":
@@ -1249,7 +1474,12 @@ def make_handler(agent: Agent):
                 device_id = self._require_auth()
                 if not device_id:
                     return
-                limit = int((qs.get("limit") or ["100"])[0] or 100)
+                try:
+                    limit = int((qs.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    return self._send(400, {"ok": False,
+                                            "error": "limit must be a number"})
+                limit = max(1, min(limit, 500))
                 if "admin" in agent.tokens.scopes_for(device_id):
                     entries = agent.audit.entries(limit)
                 else:
@@ -1269,7 +1499,7 @@ def make_handler(agent: Agent):
                     scopes=data.get("scopes"))
                 return self._send(200 if result["ok"] else 401, result)
             device_id = self._require_auth()
-            if not device_id:
+            if not device_id or not self._nonce_ok(device_id):
                 return
             if parsed.path == "/pairing-code":
                 # Admin device mints a fresh code for another device.
@@ -1280,14 +1510,20 @@ def make_handler(agent: Agent):
                 agent.audit.log("pairing_code_minted", device_id=device_id)
                 return self._send(201, {"ok": True, **info})
             if parsed.path == "/command":
-                text = str(data.get("text", ""))
+                # Android sends command/confirmed; accept both spellings.
+                text = str(data.get("text") or data.get("command") or "")
                 intent = parse_command(text)["intent"]
                 needed = INTENT_SCOPES.get(intent, {"control"})
                 if not self._require_auth(needed):
                     return
-                result = agent.execute(text,
-                                       confirm=bool(data.get("confirm")),
-                                       device_id=device_id)
+                result = agent.execute(
+                    text,
+                    confirm=bool(data.get("confirm")
+                                 or data.get("confirmed")),
+                    device_id=device_id,
+                    confirm_token=data.get("confirm_token"),
+                    request_id=(str(data["request_id"])[:128]
+                                if data.get("request_id") else None))
                 return self._send(200, result)
             if parsed.path in ("/ui/click", "/ui/type", "/ui/scroll"):
                 if not self._require_auth({"control"}):
@@ -1298,7 +1534,9 @@ def make_handler(agent: Agent):
                     target=str(data.get("target") or "").strip() or None,
                     text=str(data.get("text", "")),
                     direction=str(data.get("direction", "down")),
-                    device_id=device_id))
+                    device_id=device_id,
+                    confirm=bool(data.get("confirm")),
+                    confirm_token=data.get("confirm_token")))
             if parsed.path == "/clipboard":
                 if not self._require_auth({"clipboard"}):
                     return
@@ -1310,9 +1548,14 @@ def make_handler(agent: Agent):
                 if not self._require_auth({"files", "control"}):
                     return
                 q = str(data.get("q", ""))
+                try:
+                    limit = int(data.get("limit", 20))
+                except (TypeError, ValueError):
+                    return self._send(400, {"ok": False,
+                                            "error": "limit must be a number"})
                 return self._send(200, {"ok": True, "query": q,
                                         "results": agent.search_files(
-                                            q, int(data.get("limit", 20)))})
+                                            q, max(1, min(limit, 200)))})
             m = re.match(r"^/devices/([A-Za-z0-9]+)/(revoke|scopes)$",
                          parsed.path)
             if m:
@@ -1331,7 +1574,7 @@ def make_handler(agent: Agent):
             if not m:
                 return self._send(404, {"ok": False, "error": "not found"})
             device_id = self._require_auth()
-            if not device_id:
+            if not device_id or not self._nonce_ok(device_id):
                 return
             target_id = device_id if m.group(1) == "me" else m.group(1)
             result = agent.revoke_device(device_id, target_id)

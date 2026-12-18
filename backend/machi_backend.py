@@ -26,6 +26,13 @@ Auth model:
     land in an audit_log table (admin-readable; no secrets logged).
   * A device token can see/complete only its own tasks.
   * No unauthenticated access except a bare GET /health.
+  * Replay guard: every mutating request (except single-use pairing
+    registration) must carry a fresh X-Machi-Nonce + X-Machi-Timestamp
+    (within 120 s); a reused nonce is refused. Registration itself is
+    rate-limited after repeated wrong pairing codes.
+  * Screen text returned by a device is untrusted data: secret values
+    (OTP/password/PIN/card) are redacted from results and the audit
+    log, and screen results are flagged untrusted for the consumer.
 
 Safety: tasks asking for delete / payment / OTP / password / PIN are
 rejected at queue time, before they ever reach a PC. The Windows agent
@@ -55,6 +62,8 @@ from urllib.parse import parse_qs, urlparse
 DEFAULT_PORT = 8766
 PAIRING_TTL_SECONDS = 300          # 5 minutes, same as the Windows agent
 MAX_BODY_BYTES = 64 * 1024
+NONCE_WINDOW_SECONDS = 120         # timestamp skew / replay window
+MAX_REGISTER_FAILURES = 10         # wrong pairing codes per TTL window
 
 # Same scope vocabulary as the Windows agent.
 ALL_SCOPES = {"status", "screen", "control", "clipboard", "files", "admin"}
@@ -94,6 +103,39 @@ def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+# Secret VALUES (not just the words): "otp is 123456", "123456 is your
+# otp", card-like digit runs. Redacted from results/audit; refused in tasks.
+_LABELED_SECRET_RE = re.compile(
+    r"\b(otp|one[- ]?time (?:password|code)|password|passwd|passcode|"
+    r"pin|cvv|upi pin|secret key|api key)\b\s*(?:is|:|=)?\s*\S+",
+    re.IGNORECASE)
+_CODE_BEFORE_LABEL_RE = re.compile(
+    r"\b\d{4,8}\b(?=\s+(?:is\s+)?(?:your\s+)?"
+    r"(?:otp|one[- ]?time|verification code)\b)", re.IGNORECASE)
+_CARD_LIKE_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+
+
+def redact_secrets(text: str) -> str:
+    out = _LABELED_SECRET_RE.sub(r"\1 [redacted]", str(text))
+    out = _CODE_BEFORE_LABEL_RE.sub("[redacted]", out)
+    return _CARD_LIKE_RE.sub("[redacted]", out)
+
+
+def redact_obj(value):
+    """Recursively redact secret values in JSON-shaped data."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {k: redact_obj(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_obj(v) for v in value]
+    return value
+
+
+def contains_secret_value(text: str) -> bool:
+    return bool(_CARD_LIKE_RE.search(text or ""))
+
+
 class Backend:
     """SQLite-backed registry + queue. Thread-safe via a single lock."""
 
@@ -111,6 +153,8 @@ class Backend:
             token = secrets.token_urlsafe(32)
             self.generated_admin_token = token
         self._admin_hash = sha256_hex(token)
+        self._nonces: dict[tuple[str, str], float] = {}   # replay cache
+        self._register_failures: list[float] = []         # brute-force cap
 
     # -- schema ------------------------------------------------------------
     def _init_schema(self) -> None:
@@ -168,11 +212,36 @@ class Backend:
     # -- audit -------------------------------------------------------------
     def _audit(self, actor: str, event: str, **detail) -> None:
         """Append one audit row. Caller must hold the lock; detail must
-        never contain tokens or pairing codes."""
+        never contain tokens or pairing codes (secret values in free
+        text are redacted here as a second line of defence)."""
         self._conn.execute(
             "INSERT INTO audit_log (ts, actor, event, detail) "
             "VALUES (?, ?, ?, ?)",
-            (time.time(), actor, event, json.dumps(detail)))
+            (time.time(), actor, event, json.dumps(redact_obj(detail))))
+
+    def check_nonce(self, identity: str, nonce: str | None,
+                    timestamp: str | None) -> tuple[bool, str]:
+        """Anti-replay: fresh nonce + timestamp within the window.
+
+        Note this stops a captured request being re-sent verbatim; it
+        does not make a sniffed bearer token safe on plain HTTP."""
+        if not nonce or not (16 <= len(nonce) <= 128):
+            return False, "X-Machi-Nonce header (16-128 chars) required"
+        try:
+            ts = float(timestamp or "")
+        except ValueError:
+            return False, "X-Machi-Timestamp header required"
+        now = time.time()
+        if abs(now - ts) > NONCE_WINDOW_SECONDS:
+            return False, "timestamp outside replay window"
+        with self._lock:
+            self._nonces = {k: exp for k, exp in self._nonces.items()
+                            if exp > now}
+            key = (identity, nonce)
+            if key in self._nonces:
+                return False, "nonce already used (replay refused)"
+            self._nonces[key] = now + NONCE_WINDOW_SECONDS * 2
+        return True, ""
 
     def audit_entries(self, limit: int = 100) -> list[dict]:
         with self._lock:
@@ -228,6 +297,7 @@ class Backend:
                              ", ".join(sorted(ALL_SCOPES))}
         code = f"{secrets.randbelow(1_000_000):06d}"
         expires = time.time() + PAIRING_TTL_SECONDS
+        self._register_failures = []  # admin minting resets the cap
         with self._lock, self._conn:
             # Purge dead codes so expiry is enforced, not just checked.
             self._conn.execute(
@@ -255,12 +325,23 @@ class Backend:
                     "error": "unknown scope; valid scopes: " +
                              ", ".join(sorted(ALL_SCOPES))}
         code_hash = sha256_hex(str(pairing_code).strip())
+        now = time.time()
+        self._register_failures = [t for t in self._register_failures
+                                   if now - t < PAIRING_TTL_SECONDS]
+        if len(self._register_failures) >= MAX_REGISTER_FAILURES:
+            with self._lock, self._conn:
+                self._audit("anonymous", "register_rate_limited",
+                            failures=len(self._register_failures))
+            return {"ok": False, "rate_limited": True,
+                    "error": "too many wrong pairing codes; admin must "
+                             "mint a fresh code"}
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT * FROM pairing_codes WHERE code_hash = ?",
                 (code_hash,)).fetchone()
             if row is None or row["used_at"] is not None \
                     or time.time() > row["expires_at"]:
+                self._register_failures.append(now)
                 self._audit("anonymous", "register_failed",
                             reason="invalid_used_or_expired_code")
                 return {"ok": False,
@@ -359,7 +440,7 @@ class Backend:
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "task text required"}
-        if SENSITIVE_RE.search(text):
+        if SENSITIVE_RE.search(text) or contains_secret_value(text):
             return {"ok": False, "refused": True,
                     "error": "payment / OTP / password / PIN tasks are "
                              "never queued; the human does those steps"}
@@ -385,6 +466,18 @@ class Backend:
                 return {"ok": False, "scope_denied": True,
                         "error": "device scope illa — task needs one of: "
                                  + ", ".join(sorted(needed))}
+            # No duplicate execution: an identical task still queued/
+            # running for this device is the same job (e.g. controller
+            # retry after a timeout) — return it instead of queueing
+            # a second copy. Same text is fine again once it finishes.
+            existing = self._conn.execute(
+                "SELECT * FROM tasks WHERE device_id = ? AND text = ? "
+                "AND status IN ('queued', 'running') "
+                "ORDER BY created_at LIMIT 1",
+                (device_id, text)).fetchone()
+            if existing is not None:
+                return {"ok": True, "duplicate": True,
+                        "task": self._public_task(existing)}
             task_id = secrets.token_hex(8)
             now = time.time()
             self._conn.execute(
@@ -423,19 +516,43 @@ class Backend:
             rows = self._conn.execute(query, params).fetchall()
         return [self._public_task(r) for r in rows]
 
+    # Legal task lifecycle; done/failed/cancelled are terminal so a
+    # late or duplicate device report can never resurrect a task
+    # (which would execute it a second time) or overwrite its result.
+    TASK_TRANSITIONS = {
+        "queued": {"running", "done", "failed", "cancelled"},
+        "running": {"done", "failed", "cancelled"},
+        "done": set(),
+        "failed": set(),
+        "cancelled": set(),
+    }
+
     def update_task(self, task_id: str, status: str,
                     result: dict | None = None) -> dict:
-        if status not in ("queued", "running", "done", "failed"):
+        if status not in self.TASK_TRANSITIONS:
             return {"ok": False, "error": "status must be queued, running, "
-                                          "done, or failed"}
+                                          "done, failed, or cancelled"}
+        if result is not None:
+            # Device-returned text (esp. screen contents) is untrusted:
+            # redact secret values before it is stored or shown onward.
+            result = redact_obj(result)
+            if {"screen", "windows", "message"} & set(result):
+                result["untrusted_screen_text"] = True
         with self._lock, self._conn:
-            cur = self._conn.execute(
+            row = self._conn.execute(
+                "SELECT status FROM tasks WHERE id = ?",
+                (task_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "error": "unknown task id"}
+            if status not in self.TASK_TRANSITIONS.get(row["status"], set()):
+                return {"ok": False,
+                        "error": f"task is {row['status']} (final); "
+                                 f"cannot move to {status}"}
+            self._conn.execute(
                 "UPDATE tasks SET status = ?, result = ?, updated_at = ? "
                 "WHERE id = ?",
                 (status, json.dumps(result) if result is not None else None,
                  time.time(), task_id))
-            if cur.rowcount == 0:
-                return {"ok": False, "error": "unknown task id"}
             self._audit("device", "task_updated", task_id=task_id,
                         status=status)
         return {"ok": True, "task": self.get_task(task_id)}
@@ -461,8 +578,11 @@ def make_handler(backend: Backend):
             self.wfile.write(body)
 
         def _body(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY_BYTES:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return {}  # malformed header: empty body, JSON error upstream
+            if length < 0 or length > MAX_BODY_BYTES:
                 return {}
             raw = self.rfile.read(length) if length else b"{}"
             try:
@@ -483,13 +603,26 @@ def make_handler(backend: Backend):
             self._send(401, {"ok": False, "error": "admin token required"})
             return False
 
+        def _nonce_ok(self, identity: str) -> bool:
+            ok, error = backend.check_nonce(
+                identity, self.headers.get("X-Machi-Nonce"),
+                self.headers.get("X-Machi-Timestamp"))
+            if not ok:
+                self._send(409, {"ok": False, "error": error,
+                                 "replay_guard": True})
+            return ok
+
         def _revoke(self, target: str):
             """Admin revokes any device; a device revokes only itself."""
             if backend.is_admin(self._token()):
+                if not self._nonce_ok("admin"):
+                    return
                 result = backend.revoke_device(target, actor="admin")
                 return self._send(200 if result["ok"] else 404, result)
             device = backend.device_for_token(self._token())
             if device and target in ("me", device["id"]):
+                if not self._nonce_ok(device["id"]):
+                    return
                 result = backend.revoke_device(device["id"],
                                                actor=device["id"])
                 return self._send(200 if result["ok"] else 404, result)
@@ -512,7 +645,12 @@ def make_handler(backend: Backend):
             if parsed.path == "/audit":
                 if not self._admin_or_401():
                     return
-                limit = int((qs.get("limit") or ["100"])[0] or 100)
+                try:
+                    limit = int((qs.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    return self._send(400, {"ok": False,
+                                            "error": "limit must be a number"})
+                limit = max(1, min(limit, 500))
                 return self._send(200, {"ok": True,
                                         "audit": backend.audit_entries(limit)})
             if parsed.path == "/devices/me":
@@ -555,7 +693,7 @@ def make_handler(backend: Backend):
             parsed = urlparse(self.path)
             data = self._body()
             if parsed.path == "/pairing-codes":
-                if not self._admin_or_401():
+                if not self._admin_or_401() or not self._nonce_ok("admin"):
                     return
                 result = backend.create_pairing_code(data.get("scopes"))
                 return self._send(201 if result["ok"] else 400, result)
@@ -571,13 +709,13 @@ def make_handler(backend: Backend):
                 return self._revoke(m.group(1))
             m = re.match(r"^/devices/([A-Za-z0-9]+)/scopes$", parsed.path)
             if m:
-                if not self._admin_or_401():
+                if not self._admin_or_401() or not self._nonce_ok("admin"):
                     return
                 result = backend.set_device_scopes(m.group(1),
                                                    data.get("scopes"))
                 return self._send(200 if result["ok"] else 400, result)
             if parsed.path == "/tasks":
-                if not self._admin_or_401():
+                if not self._admin_or_401() or not self._nonce_ok("admin"):
                     return
                 result = backend.create_task(
                     str(data.get("device_id", "")),
@@ -598,7 +736,7 @@ def make_handler(backend: Backend):
             parsed = urlparse(self.path)
             m = re.match(r"^/devices/([A-Za-z0-9]+)/scopes$", parsed.path)
             if m:
-                if not self._admin_or_401():
+                if not self._admin_or_401() or not self._nonce_ok("admin"):
                     return
                 data = self._body()
                 result = backend.set_device_scopes(m.group(1),
@@ -617,6 +755,10 @@ def make_handler(backend: Backend):
                 return self._send(403, {"ok": False,
                                         "error": "only the owning device "
                                                  "(or admin) updates a task"})
+            identity = "admin" if backend.is_admin(self._token()) \
+                else device["id"]
+            if not self._nonce_ok(identity):
+                return
             data = self._body()
             result = backend.update_task(
                 m.group(1), str(data.get("status", "")),

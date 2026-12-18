@@ -12,18 +12,24 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The hands of the agent: reads the screen tree, taps, types, scrolls.
  * Only acts when AgentEngine tells it to (voice command from the user).
  *
  * Fast path: accessibility events mark a pruned snapshot dirty and a
- * 50 ms-debounced rebuild indexes it by label / content-description /
- * resource-id. Lookups hit the indexes first and every node is
+ * debounced (50 ms, max-wait capped, off the main thread) rebuild
+ * indexes it by label / content-description / resource-id / token.
+ * Window-state changes rebuild immediately (prefetch: a command
+ * usually follows navigation). Lookups hit the indexes first and
+ * every node is
  * revalidated (refresh + visible + enabled + bounds + not our own
  * package) immediately before it is clicked or typed into, so a stale
  * cached node can never be acted on blindly.
@@ -45,10 +51,16 @@ class AgentAccessibilityService : AccessibilityService() {
         val editable: Boolean,
         val scrollable: Boolean,
         val password: Boolean,
-        val node: AccessibilityNodeInfo
+        val node: AccessibilityNodeInfo,
+        // Precomputed at rebuild so lookups never re-normalize (regex)
+        // every label on every query. Empty for password fields.
+        val normLabel: String = "",
+        val normDesc: String = "",
+        val normResourceId: String = ""
     ) {
         val centerX: Int get() = bounds.centerX()
         val centerY: Int get() = bounds.centerY()
+        val area: Int get() = bounds.width() * bounds.height()
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -58,7 +70,9 @@ class AgentAccessibilityService : AccessibilityService() {
     @Volatile private var byLabel: Map<String, List<NodeSnapshot>> = emptyMap()
     @Volatile private var byDesc: Map<String, List<NodeSnapshot>> = emptyMap()
     @Volatile private var byResourceId: Map<String, List<NodeSnapshot>> = emptyMap()
+    @Volatile private var byToken: Map<String, List<NodeSnapshot>> = emptyMap()
     @Volatile private var dirty = true
+    @Volatile private var firstDirtyAtMs: Long = 0L
     @Volatile private var cachedPackage: String = ""
     @Volatile private var lastEventAtMs: Long = 0L
 
@@ -66,12 +80,40 @@ class AgentAccessibilityService : AccessibilityService() {
     @Volatile var snapshotGeneration: Long = 0L
         private set
 
-    private val rebuildRunnable = Runnable { rebuildIfDirty() }
+    // Rebuilds run off the main thread: tree traversal must not delay
+    // accessibility-event delivery or gesture dispatch on the UI thread.
+    private val rebuildExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "machi-tree").apply { isDaemon = true }
+    }
+    private val rebuildQueued = AtomicBoolean(false)
+    private val rebuildRunnable = Runnable { submitRebuild() }
+
+    private fun nowMs(): Long = SystemClock.elapsedRealtime()
+
+    /** Caller must hold cacheLock. */
+    private fun noteDirtyLocked() {
+        if (!dirty) firstDirtyAtMs = nowMs()
+        dirty = true
+        lastEventAtMs = nowMs()
+        cacheLock.notifyAll()
+    }
+
+    /** Caller must hold cacheLock. */
+    private fun clearCacheLocked(pkg: String) {
+        cachedPackage = pkg
+        snapshots = emptyList()
+        byLabel = emptyMap(); byDesc = emptyMap()
+        byResourceId = emptyMap(); byToken = emptyMap()
+        dirty = false
+        firstDirtyAtMs = 0L
+        snapshotGeneration++
+        cacheLock.notifyAll()
+    }
 
     override fun onServiceConnected() {
         instance = this
-        dirty = true
-        scheduleRebuild()
+        synchronized(cacheLock) { noteDirtyLocked() }
+        scheduleRebuild(0)
         LogBus.log("Accessibility service connected")
     }
 
@@ -84,14 +126,13 @@ class AgentAccessibilityService : AccessibilityService() {
             // snapshot ourselves.
             synchronized(cacheLock) {
                 if (cachedPackage != pkg) {
-                    cachedPackage = pkg
-                    snapshots = emptyList()
-                    byLabel = emptyMap(); byDesc = emptyMap(); byResourceId = emptyMap()
-                    snapshotGeneration++
+                    clearCacheLocked(pkg)
+                } else {
+                    dirty = false
+                    firstDirtyAtMs = 0L
+                    lastEventAtMs = nowMs()
+                    cacheLock.notifyAll()
                 }
-                dirty = false
-                lastEventAtMs = System.currentTimeMillis()
-                cacheLock.notifyAll()
             }
             return
         }
@@ -104,12 +145,14 @@ class AgentAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_SELECTED -> {
-                synchronized(cacheLock) {
-                    dirty = true
-                    lastEventAtMs = System.currentTimeMillis()
-                    cacheLock.notifyAll()
-                }
-                scheduleRebuild()
+                synchronized(cacheLock) { noteDirtyLocked() }
+                // Navigation: rebuild now so the tree is warm before
+                // the next command lands. Bursts coalesce in
+                // submitRebuild / the rebuild lock.
+                val navigation =
+                    event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                        event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+                scheduleRebuild(if (navigation) 0 else DEBOUNCE_MS)
             }
             else -> Unit
         }
@@ -119,6 +162,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         main.removeCallbacks(rebuildRunnable)
+        rebuildExecutor.shutdownNow()
         synchronized(cacheLock) { cacheLock.notifyAll() }
         if (instance === this) instance = null
         super.onDestroy()
@@ -126,18 +170,43 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** Our own action changed the screen: dirty + settle clock + rebuild. */
     private fun markDirty() {
-        synchronized(cacheLock) {
-            dirty = true
-            lastEventAtMs = System.currentTimeMillis()
-            cacheLock.notifyAll()
-        }
+        synchronized(cacheLock) { noteDirtyLocked() }
         scheduleRebuild()
     }
 
-    /** Coalesce bursts of events into one rebuild 50 ms after the last. */
-    private fun scheduleRebuild() {
+    /**
+     * Coalesce bursts into one rebuild [delayMs] after the last event,
+     * but never starve: during continuous scroll/streaming events the
+     * rebuild still runs at most [MAX_DEBOUNCE_WAIT_MS] after the first
+     * dirtying event, so settle waits cannot hang on a moving screen.
+     */
+    private fun scheduleRebuild(delayMs: Long = DEBOUNCE_MS) {
+        val waited = if (firstDirtyAtMs > 0) nowMs() - firstDirtyAtMs else 0L
+        val wait = minOf(delayMs, maxOf(0L, MAX_DEBOUNCE_WAIT_MS - waited))
         main.removeCallbacks(rebuildRunnable)
-        main.postDelayed(rebuildRunnable, DEBOUNCE_MS)
+        if (wait <= 0) rebuildRunnable.run() else main.postDelayed(rebuildRunnable, wait)
+    }
+
+    /** Queue at most one background rebuild; loop while still dirty. */
+    private fun submitRebuild() {
+        if (!rebuildQueued.compareAndSet(false, true)) return
+        try {
+            rebuildExecutor.execute {
+                try {
+                    var rounds = 0
+                    while (dirty && rounds < 3) {
+                        rebuild()
+                        rounds++
+                    }
+                } finally {
+                    rebuildQueued.set(false)
+                    if (dirty) submitRebuild()
+                }
+            }
+        } catch (_: Exception) {
+            // Executor shut down (service destroyed); nothing to rebuild.
+            rebuildQueued.set(false)
+        }
     }
 
     fun root(): AccessibilityNodeInfo? = rootInActiveWindow
@@ -174,14 +243,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val rootNode = rootInActiveWindow
         val pkg = rootNode?.packageName?.toString().orEmpty()
         if (rootNode == null || pkg == packageName) {
-            synchronized(cacheLock) {
-                cachedPackage = pkg
-                snapshots = emptyList()
-                byLabel = emptyMap(); byDesc = emptyMap(); byResourceId = emptyMap()
-                dirty = false
-                snapshotGeneration++
-                cacheLock.notifyAll()
-            }
+            synchronized(cacheLock) { clearCacheLocked(pkg) }
             return
         }
 
@@ -208,6 +270,7 @@ class AgentAccessibilityService : AccessibilityService() {
             val rawDesc = if (isPassword) "" else node.contentDescription?.toString()?.trim().orEmpty()
             val label = if (isPassword) PASSWORD_PLACEHOLDER else rawText
             val resourceId = node.viewIdResourceName?.trim().orEmpty()
+            val className = node.className?.toString().orEmpty()
             val interactive = node.isClickable || node.isEditable || node.isScrollable ||
                 node.isCheckable || node.isLongClickable
             val keep = bounds.width() > 0 && bounds.height() > 0 &&
@@ -220,14 +283,16 @@ class AgentAccessibilityService : AccessibilityService() {
                             label = label,
                             desc = rawDesc,
                             resourceId = resourceId,
-                            className = node.className?.toString().orEmpty(),
+                            className = className,
                             bounds = Rect(bounds),
                             clickable = node.isClickable,
-                            editable = node.isEditable ||
-                                node.className?.toString()?.contains("EditText") == true,
+                            editable = node.isEditable || className.contains("EditText"),
                             scrollable = node.isScrollable,
                             password = isPassword,
-                            node = node
+                            node = node,
+                            normLabel = if (isPassword) "" else normalizeKey(label),
+                            normDesc = if (isPassword) "" else normalizeKey(rawDesc),
+                            normResourceId = normalizeKey(resourceId)
                         )
                     )
                 }
@@ -237,15 +302,47 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
 
+        // Label hoisting: an unlabelled clickable/editable/scrollable
+        // wrapper inherits the smallest labelled node fully inside it,
+        // so "tap Send" ranks the button itself, not just its TextView.
+        for (i in out.indices) {
+            val snap = out[i]
+            if (snap.password || !(snap.clickable || snap.editable || snap.scrollable) ||
+                snap.normLabel.isNotEmpty() || snap.normDesc.isNotEmpty()
+            ) continue
+            var best: NodeSnapshot? = null
+            for (cand in out) {
+                if (cand === snap || cand.password) continue
+                if (cand.label.isEmpty() && cand.desc.isEmpty()) continue
+                if (cand.bounds.left >= snap.bounds.left - 2 &&
+                    cand.bounds.top >= snap.bounds.top - 2 &&
+                    cand.bounds.right <= snap.bounds.right + 2 &&
+                    cand.bounds.bottom <= snap.bounds.bottom + 2 &&
+                    (best == null || cand.area < best!!.area)
+                ) best = cand
+            }
+            best?.let { b ->
+                val text = b.label.ifEmpty { b.desc }
+                out[i] = snap.copy(label = text, normLabel = normalizeKey(text))
+            }
+        }
+
         val labelIndex = HashMap<String, MutableList<NodeSnapshot>>()
         val descIndex = HashMap<String, MutableList<NodeSnapshot>>()
         val idIndex = HashMap<String, MutableList<NodeSnapshot>>()
+        val tokenIndex = HashMap<String, MutableList<NodeSnapshot>>()
         for (snap in out) {
             if (!snap.password) {
-                normalizeKey(snap.label).takeIf { it.isNotEmpty() }
+                snap.normLabel.takeIf { it.isNotEmpty() }
                     ?.let { labelIndex.getOrPut(it) { mutableListOf() }.add(snap) }
-                normalizeKey(snap.desc).takeIf { it.isNotEmpty() }
+                snap.normDesc.takeIf { it.isNotEmpty() }
                     ?.let { descIndex.getOrPut(it) { mutableListOf() }.add(snap) }
+                val tokens = HashSet<String>()
+                snap.normLabel.split(' ').forEach { if (it.isNotEmpty()) tokens.add(it) }
+                snap.normDesc.split(' ').forEach { if (it.isNotEmpty()) tokens.add(it) }
+                for (token in tokens) {
+                    tokenIndex.getOrPut(token) { mutableListOf() }.add(snap)
+                }
             }
             if (snap.resourceId.isNotEmpty()) {
                 idIndex.getOrPut(snap.resourceId.lowercase()) { mutableListOf() }.add(snap)
@@ -263,7 +360,9 @@ class AgentAccessibilityService : AccessibilityService() {
             byLabel = labelIndex
             byDesc = descIndex
             byResourceId = idIndex
+            byToken = tokenIndex
             dirty = false
+            firstDirtyAtMs = 0L
             snapshotGeneration++
             cacheLock.notifyAll()
         }
@@ -296,10 +395,10 @@ class AgentAccessibilityService : AccessibilityService() {
             rebuildIfDirty()
             return !dirty
         }
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val deadline = nowMs() + timeoutMs
         synchronized(cacheLock) {
             while (true) {
-                val now = System.currentTimeMillis()
+                val now = nowMs()
                 val quietFor = now - lastEventAtMs
                 if (!dirty && quietFor >= quietMs) return true
                 if (now >= deadline) return !dirty
@@ -314,49 +413,79 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Wait until [text] is findable on screen (settle-driven, no polling sleep). */
-    fun waitForText(
-        text: String,
-        timeoutMs: Long = 8000,
-        shouldContinue: () -> Boolean = { true }
+    /**
+     * Park on the cache lock until [predicate] holds, waking on every
+     * accessibility event/rebuild. Predicate waits beat quiet-period
+     * settles: they return the moment the target exists instead of
+     * waiting for the whole screen to stop moving.
+     */
+    private fun waitForPredicate(
+        timeoutMs: Long,
+        shouldContinue: () -> Boolean,
+        predicate: () -> Boolean
     ): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline && shouldContinue()) {
-            if (findNode(text) != null) return true
-            val left = deadline - System.currentTimeMillis()
+        val deadline = nowMs() + timeoutMs
+        while (nowMs() < deadline && shouldContinue()) {
+            if (predicate()) return true
+            val left = deadline - nowMs()
             if (left <= 0) break
-            // Park until the next event/rebuild or a short slice, whichever first.
             synchronized(cacheLock) {
                 try {
-                    cacheLock.wait(minOf(left, 400L))
+                    cacheLock.wait(minOf(left, 250L))
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     return false
                 }
             }
         }
-        return findNode(text) != null
+        return shouldContinue() && predicate()
+    }
+
+    /** Wait until [text] is findable on screen (event-driven, no polling sleep). */
+    fun waitForText(
+        text: String,
+        timeoutMs: Long = 8000,
+        shouldContinue: () -> Boolean = { true }
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue) { findNode(text) != null }
+
+    /** Wait until any of [texts] is findable; returns which one, or null. */
+    fun waitForAnyText(
+        texts: List<String>,
+        timeoutMs: Long = 3000,
+        shouldContinue: () -> Boolean = { true }
+    ): String? {
+        var found: String? = null
+        waitForPredicate(timeoutMs, shouldContinue) {
+            found = texts.firstOrNull { findNode(it) != null }
+            found != null
+        }
+        return found
+    }
+
+    /** Wait until an editable field (optionally hint-matching) exists. */
+    fun waitForEditable(
+        hintContains: String? = null,
+        timeoutMs: Long = 3000,
+        shouldContinue: () -> Boolean = { true }
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue) {
+        findEditable(hintContains) != null
+    }
+
+    /** Wait until any of [texts] is findable or an editable field exists. */
+    fun waitForTextOrEditable(
+        texts: List<String>,
+        hintContains: String? = null,
+        timeoutMs: Long = 3000,
+        shouldContinue: () -> Boolean = { true }
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue) {
+        texts.any { findNode(it) != null } || findEditable(hintContains) != null
     }
 
     fun waitForPackage(
         pkg: String,
         timeoutMs: Long = 10000,
         shouldContinue: () -> Boolean = { true }
-    ): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline && shouldContinue()) {
-            if (currentPackage() == pkg) return true
-            synchronized(cacheLock) {
-                try {
-                    cacheLock.wait(250L)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    return false
-                }
-            }
-        }
-        return currentPackage() == pkg
-    }
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue) { currentPackage() == pkg }
 
     // -------------------------------------------------------------- lookup
 
@@ -373,40 +502,60 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Indexed lookup: exact label/desc first, then prefix, then
-     * contains — preferring clickable, smaller (more specific) nodes.
-     * Candidates are revalidated; a stale hit forces one rebuild+retry.
+     * Indexed lookup: exact label/desc first, then token-index
+     * contains/prefix, then full contains scan — preferring prefix
+     * matches, clickable, smaller (more specific) nodes. Candidates
+     * are revalidated; a stale hit forces one rebuild+retry. All
+     * comparisons use precomputed normalized fields (no regex here).
      */
-    fun findNode(query: String): AccessibilityNodeInfo? {
+    fun findNode(query: String): AccessibilityNodeInfo? = findSnapshot(query)?.node
+
+    private fun findSnapshot(query: String): NodeSnapshot? {
         val q = normalizeKey(query)
         if (q.isEmpty()) return null
         repeat(2) { attempt ->
             val snaps = snapshot()
             val exact = (byLabel[q].orEmpty() + byDesc[q].orEmpty())
-                .filter { !it.password }
-            val ranked = when {
-                exact.isNotEmpty() -> exact
-                else -> snaps.filter { snap ->
-                    !snap.password && (normalizeKey(snap.label).contains(q) ||
-                        normalizeKey(snap.desc).contains(q))
-                }.sortedWith(
-                    compareByDescending<NodeSnapshot> {
-                        normalizeKey(it.label).startsWith(q) || normalizeKey(it.desc).startsWith(q)
-                    }.thenByDescending { it.clickable }
-                        .thenBy { it.bounds.width() * it.bounds.height() }
-                )
-            }
+                .filter { !it.password }.distinct()
+            val ranked = rank(q, exact.ifEmpty { containsCandidates(q, snaps) })
             val hit = ranked.firstOrNull { revalidate(it.node) }
-            if (hit != null) return hit.node
+            if (hit != null) return hit
             if (ranked.isNotEmpty() && attempt == 0) {
                 // Everything indexed was stale: rebuild once and retry.
-                dirty = true
+                synchronized(cacheLock) { noteDirtyLocked() }
                 rebuild()
             } else {
                 return null
             }
         }
         return null
+    }
+
+    private fun rank(q: String, candidates: List<NodeSnapshot>): List<NodeSnapshot> =
+        candidates.sortedWith(
+            compareByDescending<NodeSnapshot> {
+                it.normLabel.startsWith(q) || it.normDesc.startsWith(q)
+            }.thenByDescending { it.clickable }
+                .thenBy { it.area }
+        )
+
+    /** Contains candidates via the token index; full scan only on miss. */
+    private fun containsCandidates(q: String, snaps: List<NodeSnapshot>): List<NodeSnapshot> {
+        val pool = LinkedHashSet<NodeSnapshot>()
+        byToken[q.substringBefore(' ')]?.let { pool.addAll(it) }
+        if (pool.isEmpty() && ' ' !in q) {
+            // Partial word ("sen" -> "send"): scan token keys, not nodes.
+            for ((token, list) in byToken) {
+                if (token.startsWith(q) || q.startsWith(token)) pool.addAll(list)
+            }
+        }
+        val fromPool = pool.filter {
+            !it.password && (it.normLabel.contains(q) || it.normDesc.contains(q))
+        }
+        if (fromPool.isNotEmpty()) return fromPool
+        return snaps.filter {
+            !it.password && (it.normLabel.contains(q) || it.normDesc.contains(q))
+        }
     }
 
     /**
@@ -433,12 +582,22 @@ class AgentAccessibilityService : AccessibilityService() {
      * Tap a node: revalidate, walk up to a clickable parent doing
      * ACTION_CLICK, else a 60 ms gesture tap at the node's centre.
      */
-    fun clickNode(node: AccessibilityNodeInfo): Boolean {
+    fun clickNode(node: AccessibilityNodeInfo): Boolean =
+        clickNodeInternal(node, prevalidated = false)
+
+    private fun clickNodeInternal(node: AccessibilityNodeInfo, prevalidated: Boolean): Boolean {
         if (node.isPassword) {
             LogBus.log("Refusing to click a password field")
             return false
         }
-        if (!revalidate(node)) return false
+        // findSnapshot already refreshed+checked this node moments ago;
+        // a second refresh() IPC here only adds latency. Cheap local
+        // guards still run so a just-hidden/own-package node is refused.
+        if (prevalidated) {
+            if (node.packageName?.toString() == packageName ||
+                !node.isVisibleToUser || !node.isEnabled
+            ) return false
+        } else if (!revalidate(node)) return false
         var cur: AccessibilityNodeInfo? = node
         var hops = 0
         while (cur != null && hops < 8) {
@@ -460,11 +619,11 @@ class AgentAccessibilityService : AccessibilityService() {
     fun clickText(query: String): Boolean = clickText(query, logMiss = true)
 
     private fun clickText(query: String, logMiss: Boolean): Boolean {
-        val node = findNode(query) ?: run {
+        val snap = findSnapshot(query) ?: run {
             if (logMiss) LogBus.log("Not found on screen: $query")
             return false
         }
-        val ok = clickNode(node)
+        val ok = clickNodeInternal(snap.node, prevalidated = true)
         LogBus.log("Tap '$query' -> $ok")
         if (ok) markDirty()
         return ok
@@ -482,18 +641,18 @@ class AgentAccessibilityService : AccessibilityService() {
     fun findEditable(hintContains: String? = null): AccessibilityNodeInfo? {
         val editables = snapshot().filter { it.editable && !it.password }
         if (hintContains != null) {
-            val hint = hintContains.lowercase()
+            val hint = normalizeKey(hintContains)
             editables.firstOrNull { snap ->
-                snap.label.lowercase().contains(hint) ||
-                    snap.desc.lowercase().contains(hint) ||
-                    snap.resourceId.lowercase().contains(hint) ||
-                    snap.node.hintText?.toString()?.lowercase()?.contains(hint) == true
+                snap.normLabel.contains(hint) || snap.normDesc.contains(hint) ||
+                    snap.normResourceId.contains(hint) ||
+                    snap.node.hintText?.toString()
+                        ?.let { normalizeKey(it).contains(hint) } == true
             }?.takeIf { revalidate(it.node) }?.let { return it.node }
         }
         editables.firstOrNull { it.node.isFocused && revalidate(it.node) }
             ?.let { return it.node }
         return editables
-            .sortedByDescending { it.bounds.width() * it.bounds.height() }
+            .sortedByDescending { it.area }
             .firstOrNull { revalidate(it.node) }?.node
     }
 
@@ -502,12 +661,19 @@ class AgentAccessibilityService : AccessibilityService() {
      * to clipboard paste (previous clipboard restored afterwards so the
      * typed text does not linger there). Password fields are refused.
      */
-    fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
+    fun setText(node: AccessibilityNodeInfo, text: String): Boolean =
+        setTextInternal(node, text, prevalidated = false)
+
+    private fun setTextInternal(
+        node: AccessibilityNodeInfo,
+        text: String,
+        prevalidated: Boolean
+    ): Boolean {
         if (node.isPassword) {
             LogBus.log("Refusing to type into a password field")
             return false
         }
-        if (!revalidate(node)) return false
+        if (!prevalidated && !revalidate(node)) return false
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle()
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -574,39 +740,37 @@ class AgentAccessibilityService : AccessibilityService() {
             LogBus.log("No text field found")
             return false
         }
-        return setText(field, text)
+        // findEditable just revalidated this field; don't refresh again.
+        return setTextInternal(field, text, prevalidated = true)
     }
 
     // -------------------------------------------------------------- scroll
 
-    private fun scrollableNode(): AccessibilityNodeInfo? =
-        snapshot().filter { it.scrollable }
-            .sortedByDescending { it.bounds.width() * it.bounds.height() }
-            .firstOrNull { revalidate(it.node) }?.node
-
-    fun scrollForward(): Boolean {
-        val scrollable = scrollableNode()
-        if (scrollable != null &&
-            scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-        ) {
-            markDirty()
-            return true
+    /**
+     * ACTION_SCROLL_FORWARD/BACKWARD on the largest scrollable that
+     * accepts it (nested lists: the outer one may already be at its
+     * end), gesture swipe only if no scrollable accepts the action.
+     */
+    private fun scroll(action: Int): Boolean {
+        val candidates = snapshot().filter { it.scrollable }
+            .sortedByDescending { it.area }
+        for (snap in candidates) {
+            if (revalidate(snap.node) && snap.node.performAction(action)) {
+                markDirty()
+                return true
+            }
         }
         val dm = resources.displayMetrics
-        return swipe(dm.widthPixels / 2f, dm.heightPixels * 0.75f, dm.widthPixels / 2f, dm.heightPixels * 0.3f, 280)
+        return if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+            swipe(dm.widthPixels / 2f, dm.heightPixels * 0.75f, dm.widthPixels / 2f, dm.heightPixels * 0.3f, 280)
+        } else {
+            swipe(dm.widthPixels / 2f, dm.heightPixels * 0.3f, dm.widthPixels / 2f, dm.heightPixels * 0.75f, 280)
+        }
     }
 
-    fun scrollBackward(): Boolean {
-        val scrollable = scrollableNode()
-        if (scrollable != null &&
-            scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
-        ) {
-            markDirty()
-            return true
-        }
-        val dm = resources.displayMetrics
-        return swipe(dm.widthPixels / 2f, dm.heightPixels * 0.3f, dm.widthPixels / 2f, dm.heightPixels * 0.75f, 280)
-    }
+    fun scrollForward(): Boolean = scroll(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+
+    fun scrollBackward(): Boolean = scroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
 
     /**
      * Scroll (ACTION_SCROLL_FORWARD, gesture fallback) until [text] is
@@ -635,7 +799,7 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             val moved = if (forward) scrollForward() else scrollBackward()
             scrolls++
-            waitForSettle(timeoutMs = 1500, quietMs = 150)
+            waitForSettle(timeoutMs = 1200, quietMs = 100)
             if (!moved && screenSignature() == signature) {
                 LogBus.log("scrollUntil '$text': cannot scroll further, end reached")
                 return findNode(text) != null
@@ -645,9 +809,12 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     private fun screenSignature(): Int {
-        val texts = screenTexts()
-        var hash = texts.size
-        for (t in texts) hash = hash * 31 + t.hashCode()
+        val snaps = snapshot()
+        var hash = snaps.size
+        for (snap in snaps) {
+            hash = hash * 31 + snap.normLabel.hashCode()
+            hash = hash * 31 + snap.normDesc.hashCode()
+        }
         return hash
     }
 
@@ -736,16 +903,20 @@ class AgentAccessibilityService : AccessibilityService() {
         var instance: AgentAccessibilityService? = null
 
         private const val DEBOUNCE_MS = 50L
+        private const val MAX_DEBOUNCE_WAIT_MS = 120L
         private const val TAP_MS = 60L
         private const val MAX_DEPTH = 40
         private const val MAX_VISITED = 1500
         private const val MAX_SNAPSHOTS = 500
         const val PASSWORD_PLACEHOLDER = "[password field]"
 
+        private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
+        private val WHITESPACE = Regex("\\s+")
+
         /** Lowercase, punctuation-free, single-spaced key for indexing. */
         fun normalizeKey(s: String): String = s.lowercase()
-            .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(NON_WORD, " ")
+            .replace(WHITESPACE, " ")
             .trim()
     }
 }

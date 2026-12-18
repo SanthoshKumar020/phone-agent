@@ -7,6 +7,7 @@ needed** for the core agent. Optional packages unlock extras:
 | Package | Unlocks | Install |
 |---|---|---|
 | `pywinauto` | UIA screen control: see the screen, click/type/scroll by element name | `pip install pywinauto` (Windows) |
+| `pyautogui` | last-resort coordinate click/type/scroll when UIA + Win32 both fail | `pip install pyautogui` (Windows) |
 | `qrcode` | pairing QR code printed in the console | `pip install qrcode` |
 | `psutil` | nicer CPU/RAM/battery numbers | `pip install psutil` |
 
@@ -86,8 +87,15 @@ offscreen elements dropped, unnamed wrapper panes collapsed, capped
 at 300 elements), and acts on elements by **Name or AutomationId**
 using UIA patterns — Invoke for buttons, Toggle for checkboxes,
 SelectionItem for list/tab items, Value for text fields, Scroll for
-scrollable areas. Coordinate clicking is only a last resort and the
-reply says which method was used (`"via": "invoke-pattern"` etc.).
+scrollable areas. Fallback chain, in order: **UIA patterns → Win32
+window messages** (`BM_CLICK` / `WM_SETTEXT` / `WM_VSCROLL`, no extra
+install) **→ pywinauto element click/keystrokes → PyAutoGUI
+coordinates last** (optional install). The reply always says which
+rung acted (`"via": "invoke-pattern"`, `"win32-message"`,
+`"pyautogui-last-resort"`, ...). Desktop/window handles and the
+element tree are cached briefly (invalidated after every action),
+AutomationId lookup (`click id:saveBtn`) hits an index, and waiting
+for an element polls until a ~1.5 s deadline instead of fixed sleeps.
 Element not found? The reply lists what *is* on screen.
 
 ## Endpoints
@@ -100,7 +108,7 @@ Element not found? The reply lists what *is* on screen.
 | GET | `/status` | status | CPU / RAM / disk / battery / OS |
 | GET | `/screen` | screen | pruned UIA tree + spoken summary |
 | POST | `/command` | per intent | `{"text": "...", "confirm": false}` |
-| POST | `/ui/click` | control | `{"target": "save"}` or `{"target": "id:saveBtn"}` |
+| POST | `/ui/click` | control | `{"target": "save"}` or `{"target": "id:saveBtn"}`; destructive targets need `"confirm": true` |
 | POST | `/ui/type` | control | `{"text": "hello", "target": "search"}` |
 | POST | `/ui/scroll` | control | `{"direction": "down", "target": "editor"}` |
 | GET/POST | `/clipboard` | clipboard | read / set clipboard text |
@@ -144,7 +152,11 @@ Element not found? The reply lists what *is* on screen.
   clicking a Delete button. Delete in Explorer yourself so it lands
   in the Recycle Bin.
 - **Payment / OTP / password / PIN commands are refused** — those
-  steps are always yours to type, on screen too.
+  steps are always yours to type, on screen too, confirm or not.
+- **Destructive UI targets need confirm** — Discard, Don't save,
+  Close, Shutdown, Restart, Sign out, Reset, Overwrite and friends
+  reply `confirm_required` until re-sent with `"confirm": true`
+  (both `/command` and `/ui/click`).
 - File paths can't escape your home folders; overwrites are refused.
 - Clipboard is capped at 20,000 characters; request bodies at 64 KB.
 

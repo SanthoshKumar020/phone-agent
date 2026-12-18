@@ -139,14 +139,24 @@ object CommandParser {
                 if (parts.size >= 2) return AgentCommand.Multi(parts)
             }
         }
+        // Laptop commands route to the PC before any phone-screen intent
+        // ("laptop la screen la enna irukku" is not the phone screen).
+        if (s.contains("laptop la") || s.contains("computer la") || s.contains("pc la") ||
+            listOf("laptop", "computer").any { s.startsWith(it) }
+        ) {
+            val cmd = raw.replace(Regex("(?i)\\b(laptop|computer|pc)\\b\\s*(la|le)?"), " ")
+                .replace(Regex("\\s+"), " ").trim()
+            if (cmd.isNotBlank()) return AgentCommand.LaptopCommand(cmd)
+        }
         if (s.contains("back") || s.contains("pinnaadi") || s.contains("pinnadi")) return AgentCommand.Back
         if (s == "home" || s.contains("home po") || s.contains("home screen")) return AgentCommand.Home
-        if (s.contains("scroll down") || s.contains("keela scroll") || s == "scroll" ||
-            s.contains("scroll pannu") || s.contains("keezha po")
-        ) return AgentCommand.ScrollDown
+        // Up before down: "mela scroll pannu" also contains "scroll pannu".
         if (s.contains("scroll up") || s.contains("mela scroll") || s.contains("mel scroll")) {
             return AgentCommand.ScrollUp
         }
+        if (s.contains("scroll down") || s.contains("keela scroll") || s == "scroll" ||
+            s.contains("scroll pannu") || s.contains("keezha po")
+        ) return AgentCommand.ScrollDown
         if (s.contains("screen la enna") || s.contains("read screen") || s.contains("enna irukku screen")) {
             return AgentCommand.ReadScreen
         }
@@ -227,7 +237,8 @@ object CommandParser {
             val page=listOf("wifi","bluetooth","battery","display","sound","accessibility").firstOrNull{s.contains(it)}?:""
             return AgentCommand.OpenSettings(page)
         }
-        Regex("(https?://\\S+|www\\.\\S+|\\S+\\.(com|in|org|net))").find(s)?.let{
+        // Search raw, not normed s: norm() strips the dot in "youtube.com".
+        Regex("(https?://\\S+|www\\.\\S+|\\S+\\.(com|in|org|net))").find(raw.lowercase())?.let{
             var u=it.groupValues[1]; if(!u.startsWith("http"))u="https://$u"; return AgentCommand.OpenWebsite(u)}
         if (s.startsWith("search ")||s.contains("google la")||s.contains("search pannu")) {
             var q=raw.replace(Regex("(?i)google la|search pannu|search|thedu")," ").replace(Regex("\\s+")," ").trim()
@@ -385,8 +396,10 @@ object CommandParser {
                 return AgentCommand.WhatsAppMessage(contact, after.ifEmpty { "hi" })
             }
         }
-        // "whatsapp sopna hi" -> contact = first word, rest = message
-        val words = clean(bodyNorm).split(" ").filter { it.isNotEmpty() }
+        // "whatsapp sopna hi" -> contact = first word, rest = message.
+        // "whatsapp open pannu" is an app open, not a message to "Open".
+        val words = clean(bodyNorm).split(" ")
+            .filter { it.isNotEmpty() && it !in listOf("open", "launch") }
         if (words.size >= 2) {
             val contact = words[0].replaceFirstChar { it.uppercase() }
             val msg = words.drop(1).joinToString(" ")
@@ -401,8 +414,13 @@ object CommandParser {
         return null
     }
 
-    /** Yes/no confirmation in Tanglish/English/Tamil. */
+    /**
+     * Yes/no confirmation in Tanglish/English/Tamil.
+     * Negation anywhere wins: "ok vendam" / "aama illa" / "okay but no"
+     * must never count as yes — a wrong yes sends the message.
+     */
     fun isYes(s: String): Boolean {
+        if (isNo(s)) return false
         val n = norm(s)
         return listOf("yes", "aama", "aamaa", "ama", "ok", "okay", "seri", "sari", "pannu",
             "send pannu", "anupu", "confirm", "ஆமா", "சரி").any { n == it || n.startsWith("$it ") }
@@ -410,7 +428,8 @@ object CommandParser {
 
     fun isNo(s: String): Boolean {
         val n = norm(s)
+        val tokens = n.split(" ")
         return listOf("no", "illa", "vendam", "vendaam", "cancel", "stop", "niruthu",
-            "இல்லை", "வேண்டாம்").any { n == it || n.startsWith("$it ") }
+            "இல்லை", "வேண்டாம்").any { it in tokens }
     }
 }

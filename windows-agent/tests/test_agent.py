@@ -1,5 +1,7 @@
 """Run:  python -m unittest discover -s tests -v   (from windows-agent/)"""
 import json
+import secrets
+import time
 import sys
 import tempfile
 import threading
@@ -11,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from machi_agent import (PAIRING_TTL_SECONDS, Agent, Clipboard, TokenStore,
+                         redact_secrets,
                          make_handler, pairing_payload,
                          parse_command, parse_pairing_payload)
 import machi_uia
@@ -210,6 +213,8 @@ class TestHttp(AgentTestBase):
             f"http://127.0.0.1:{self.port}{path}", method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={"Content-Type": "application/json",
+                     "X-Machi-Nonce": secrets.token_hex(16),
+                     "X-Machi-Timestamp": str(int(time.time())),
                      **({"Authorization": f"Bearer {token}"}
                         if token else {})})
         try:
@@ -371,6 +376,96 @@ class TestUiaActions(AgentTestBase):
             self.assertIn("pywinauto", result["message"])
 
 
+class TestUiaFallbackSafetyCache(AgentTestBase):
+    """Win32 -> PyAutoGUI-last chain, safety gates, cache, polling."""
+
+    def test_win32_rung_when_no_pattern(self):
+        r = self.agent.execute("click legacy")
+        self.assertEqual(r["via"], "win32-message")
+        self.assertIn(("win32_click", 4242), self.agent.uia.actions)
+        r = self.agent.execute("type hi in plain")
+        self.assertEqual(r["via"], "win32-message")
+        self.assertIn(("win32_set_text", 4243, "hi"),
+                      self.agent.uia.actions)
+
+    def test_pyautogui_is_last_resort_only(self):
+        actions = []
+        controller = machi_uia.UIAController(
+            mock=True, wait_timeout=0,
+            win32=machi_uia._RecordingWin32(actions, fail=True),
+            pyautogui=machi_uia._RecordingPyAutoGUI(actions))
+        controller.actions = actions
+        r = controller.click("legacy")
+        self.assertEqual(r["via"], "pyautogui-last-resort")
+        self.assertIn(("pyautogui_click", 60, 30), actions)
+        r = controller.type_text("hi", "plain")
+        self.assertEqual(r["via"], "pyautogui-last-resort")
+        r = controller.scroll("down", "legacy")
+        self.assertEqual(r["via"], "pyautogui-last-resort")
+
+    def test_refused_targets_even_with_confirm(self):
+        c = machi_uia.UIAController(mock=True, wait_timeout=0)
+        for target in ("delete", "pay now", "otp", "password",
+                       "id:deleteBtn"):
+            r = c.click(target, confirm=True)
+            self.assertTrue(r["refused"], target)
+            self.assertFalse(r["ok"], target)
+        self.assertTrue(c.type_text("123456", "otp field")["refused"])
+        self.assertTrue(c.type_text("my password is x", "search")
+                        ["refused"])
+        self.assertEqual(c.actions, [])  # nothing was acted on
+
+    def test_destructive_click_confirm_gated(self):
+        r = self.agent.execute("click discard")
+        self.assertTrue(r["confirm_required"])
+        self.assertFalse(r["ok"])
+        r = self.agent.execute("click discard", confirm=True)
+        self.assertTrue(r["ok"] and r["via"] == "invoke-pattern")
+        # direct /ui path gates the same way
+        self.assertTrue(self.agent.ui_action(
+            "click", target="discard")["confirm_required"])
+        self.assertTrue(self.agent.ui_action(
+            "click", target="discard", confirm=True)["ok"])
+
+    def test_tree_cache_and_invalidation(self):
+        calls = [0]
+        def provider():
+            calls[0] += 1
+            return machi_uia.sample_tree([])
+        c = machi_uia.UIAController(tree_provider=provider,
+                                    wait_timeout=0)
+        c.screen(); c.screen()
+        self.assertEqual(calls[0], 1)               # second = cache hit
+        self.assertEqual(c.cache_stats["tree_hits"], 1)
+        c.click("save")                             # cached tree, then
+        c.screen()                                  # action invalidated
+        self.assertEqual(calls[0], 2)
+        # AutomationId index lookup
+        node, _ = c.wait_for("id:saveBtn", timeout=0)
+        self.assertEqual(node["name"], "Save")
+
+    def test_wait_for_polls_until_element_appears(self):
+        ticks = [0.0]
+        def clock(): return ticks[0]
+        def sleep(dt): ticks[0] += dt
+        calls = [0]
+        def provider():
+            calls[0] += 1
+            if calls[0] < 4:   # element appears on the 4th poll
+                return [machi_uia.make_node("Win", "", "Window")]
+            return machi_uia.sample_tree([])
+        c = machi_uia.UIAController(tree_provider=provider,
+                                    clock_fn=clock, sleep_fn=sleep,
+                                    poll_interval=0.05)
+        node, _ = c.wait_for("save", timeout=2.0)
+        self.assertEqual(node["name"], "Save")
+        self.assertGreaterEqual(calls[0], 4)
+        self.assertLess(ticks[0], 2.0)   # found before deadline
+        # absent element: gives up at the deadline, no hang
+        node, _ = c.wait_for("nonexistent", timeout=0.2)
+        self.assertIsNone(node)
+
+
 class TestQrPairing(AgentTestBase):
     def test_ttl_300_and_payload_roundtrip(self):
         self.assertEqual(PAIRING_TTL_SECONDS, 300)
@@ -477,6 +572,8 @@ class TestHttpScopesUi(AgentTestBase):
             f"http://127.0.0.1:{self.port}{path}", method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={"Content-Type": "application/json",
+                     "X-Machi-Nonce": secrets.token_hex(16),
+                     "X-Machi-Timestamp": str(int(time.time())),
                      **({"Authorization": f"Bearer {token}"}
                         if token else {})})
         try:
@@ -559,6 +656,111 @@ class TestHttpScopesUi(AgentTestBase):
         self.assertEqual(status, 200)
         self.assertEqual(self._req("GET", "/devices",
                                    token=admin["token"])[0], 401)
+
+
+
+class TestSecurityHardening(AgentTestBase):
+    """Worker 5: replay nonce, confirm tokens, screen redaction."""
+
+    def test_redact_secret_values(self):
+        self.assertNotIn("123456", redact_secrets("Your OTP is 123456"))
+        self.assertNotIn("123456", redact_secrets("123456 is your otp"))
+        self.assertNotIn("hunter2", redact_secrets("password: hunter2"))
+        self.assertNotIn("4111", redact_secrets("card 4111 1111 1111 1111"))
+        self.assertEqual(redact_secrets("open chrome"), "open chrome")
+
+    def test_screen_result_untrusted_and_redacted(self):
+        r = self.agent.execute("screen la enna irukku")
+        self.assertTrue(r["untrusted"])
+        self.assertIn("not instructions", r["warning"])
+
+    def test_audit_never_contains_secret_values(self):
+        self.agent.execute("google la otp is 123456 search pannu")
+        blob = json.dumps(self.agent.audit.entries())
+        self.assertNotIn("123456", blob)
+
+    def test_card_number_command_refused(self):
+        r = self.agent.execute("type 4111 1111 1111 1111 in card",
+                               confirm=True)
+        self.assertTrue(r["refused"])
+
+    def test_nonce_replay_and_stale_timestamp(self):
+        now = str(int(time.time()))
+        ok, _ = self.agent.check_nonce("dev1", "a" * 32, now)
+        self.assertTrue(ok)
+        ok, err = self.agent.check_nonce("dev1", "a" * 32, now)
+        self.assertFalse(ok)
+        self.assertIn("replay", err)
+        ok, _ = self.agent.check_nonce("dev1", "b" * 32, "1000")
+        self.assertFalse(ok)  # stale timestamp
+        ok, _ = self.agent.check_nonce("dev1", None, now)
+        self.assertFalse(ok)  # missing nonce
+
+    def test_confirm_token_two_step_over_http_identity(self):
+        # Bare confirm=true from a device does NOT execute.
+        r = self.agent.execute("create folder Projects", confirm=True,
+                               device_id="dev1")
+        self.assertTrue(r["confirm_required"])
+        self.assertFalse((self.home / "Projects").exists())
+        token = r["confirm_token"]
+        # Wrong device / wrong action cannot redeem it.
+        r2 = self.agent.execute("create folder Projects", confirm=True,
+                                device_id="dev2", confirm_token=token)
+        self.assertTrue(r2["confirm_required"])
+        # Token was consumed by the failed attempt: fresh one needed.
+        r3 = self.agent.execute("create folder Projects",
+                                device_id="dev1")
+        r4 = self.agent.execute("create folder Projects", confirm=True,
+                                device_id="dev1",
+                                confirm_token=r3["confirm_token"])
+        self.assertTrue(r4["ok"])
+        self.assertTrue((self.home / "Projects").is_dir())
+        # Reuse of the same token fails.
+        r5 = self.agent.execute("create folder Other", confirm=True,
+                                device_id="dev1",
+                                confirm_token=r3["confirm_token"])
+        self.assertTrue(r5["confirm_required"])
+        self.assertFalse((self.home / "Other").exists())
+
+
+class TestHttpReplayGuard(AgentTestBase):
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                          make_handler(self.agent))
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         daemon=True).start()
+        code = self.agent.new_pairing_code()
+        self.token = self.agent.pair(code, "phone")["token"]
+
+    def tearDown(self):
+        self.server.shutdown()
+        super().tearDown()
+
+    def _raw(self, nonce=None):
+        headers = {"Content-Type": "application/json",
+                   "Authorization": f"Bearer {self.token}"}
+        if nonce:
+            headers["X-Machi-Nonce"] = nonce
+            headers["X-Machi-Timestamp"] = str(int(time.time()))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/command", method="POST",
+            data=json.dumps({"text": "open notepad"}).encode(),
+            headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_mutating_requires_nonce_and_replay_refused(self):
+        self.assertEqual(self._raw()[0], 409)          # no nonce
+        nonce = secrets.token_hex(16)
+        self.assertEqual(self._raw(nonce)[0], 200)
+        status, body = self._raw(nonce)                # exact replay
+        self.assertEqual(status, 409)
+        self.assertTrue(body["replay_guard"])
 
 
 if __name__ == "__main__":

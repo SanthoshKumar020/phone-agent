@@ -5,11 +5,13 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import java.util.ArrayDeque
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -45,6 +47,84 @@ class AgentEngine(
     private val generation = AtomicLong(0)
     private val activeGeneration = AtomicLong(-1)
     @Volatile private var currentFuture: Future<*>? = null
+
+    // ------------------------------------------------- speculative resolve
+    // Streaming partials arrive while the user is still speaking.
+    // Pre-warming the pruned tree / pre-resolving a contact then means
+    // the final utterance executes against a warm cache instead of
+    // paying tree rebuild + contacts query after endpointing.
+    // Speculation NEVER acts: no tap/type/send/call happens here.
+    private val speculativeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "machi-spec").apply { isDaemon = true }
+    }
+    private val speculativeRunning = AtomicBoolean(false)
+    @Volatile private var lastPartial: String = ""
+    @Volatile private var lastPartialAtMs: Long = 0L
+    @Volatile private var speculativeCmd: AgentCommand? = null
+    @Volatile private var speculativeAtMs: Long = 0L
+    @Volatile private var speculativeContact: Pair<String, ContactResolver.Resolution>? = null
+    @Volatile private var speculativeContactAtMs: Long = 0L
+
+    init {
+        // Minimal integration point: VoiceManager.onPartial exists but
+        // was unwired. If the wake/STT work wires it elsewhere, chain
+        // the two handlers instead of overwriting this one.
+        voice.onPartial = { partial -> onPartialTranscript(partial) }
+    }
+
+    /** Partial transcript hook: throttled, deduped, off the main thread. */
+    fun onPartialTranscript(partial: String) {
+        if (busy) return
+        val text = partial.trim()
+        if (text.length < 3) return
+        val now = SystemClock.elapsedRealtime()
+        if (text.equals(lastPartial, ignoreCase = true) || now - lastPartialAtMs < 250) return
+        lastPartial = text
+        lastPartialAtMs = now
+        if (!speculativeRunning.compareAndSet(false, true)) return
+        try {
+            speculativeExecutor.execute {
+                try {
+                    speculate(text)
+                } finally {
+                    speculativeRunning.set(false)
+                }
+            }
+        } catch (_: Exception) {
+            speculativeRunning.set(false)
+        }
+    }
+
+    private fun speculate(text: String) {
+        if (busy) return
+        val cmd = try {
+            CommandParser.parse(text)
+        } catch (_: Exception) {
+            return
+        }
+        val svc = AgentAccessibilityService.instance
+        when (cmd) {
+            is AgentCommand.TapText -> svc?.let { it.snapshot(); it.findNode(cmd.text) }
+            is AgentCommand.ScrollUntil -> svc?.let { it.snapshot(); it.findNode(cmd.text) }
+            is AgentCommand.TypeText, is AgentCommand.ReadScreen,
+            is AgentCommand.ScrollDown, is AgentCommand.ScrollUp -> svc?.snapshot()
+            is AgentCommand.WhatsAppMessage -> cacheSpeculativeContact(cmd.contact)
+            is AgentCommand.CallContact -> cacheSpeculativeContact(cmd.name)
+            else -> return
+        }
+        speculativeCmd = cmd
+        speculativeAtMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun cacheSpeculativeContact(spoken: String) {
+        try {
+            val resolution = DeviceContacts.resolve(ctx, spoken)
+            speculativeContact = spoken.lowercase() to resolution
+            speculativeContactAtMs = SystemClock.elapsedRealtime()
+        } catch (e: Exception) {
+            LogBus.log("Speculative contact resolve failed: ${e.message}")
+        }
+    }
 
     // ------------------------------------------------------------ undo stack
 
@@ -126,6 +206,11 @@ class AgentEngine(
                     LlmParser.parse(ctx, utterance)?.let { cmd = it }
                 }
                 checkAlive()
+                if (cmd == speculativeCmd &&
+                    SystemClock.elapsedRealtime() - speculativeAtMs < 5000
+                ) {
+                    LogBus.log("Speculative partial hit: tree/contact cache warm")
+                }
                 LogBus.log("Command: $cmd")
                 val clarification = Brain.clarification(cmd)
                 if (clarification != null) {
@@ -178,7 +263,7 @@ class AgentEngine(
     }
 
     /** Settle wait instead of a fixed sleep after an action. */
-    private fun settle(timeoutMs: Long = 2500, quietMs: Long = 150) {
+    private fun settle(timeoutMs: Long = 2500, quietMs: Long = 100) {
         val s = AgentAccessibilityService.instance
         if (s == null) {
             sleep(300)
@@ -194,6 +279,18 @@ class AgentEngine(
         val found = s.waitForText(text, timeoutMs) { alive() }
         checkAlive()
         return found
+    }
+
+    /** Click the first of [queries] that appears within [timeoutMs]. */
+    private fun clickAnyOfWhenReady(
+        s: AgentAccessibilityService,
+        queries: List<String>,
+        timeoutMs: Long = 2000
+    ): Boolean {
+        if (s.clickAnyOf(queries)) return true
+        val found = s.waitForAnyText(queries, timeoutMs) { alive() }
+        checkAlive()
+        return found != null && s.clickAnyOf(queries)
     }
 
     private fun waitForPackage(pkg: String, timeoutMs: Long = 10000): Boolean {
@@ -212,7 +309,9 @@ class AgentEngine(
             confirmUi(question) { choice ->
                 synchronized(lock) { if (answer == null) { answer = choice; lock.notifyAll() } }
             }
-            // Also listen for spoken yes/no after a short pause.
+            // Also listen for spoken yes/no once the question has
+            // mostly been spoken (short questions confirm faster).
+            val listenDelayMs = (900 + question.length * 35L).coerceIn(1200, 4000)
             main.postDelayed({
                 voice.listen(
                     onResult = { heard ->
@@ -224,7 +323,7 @@ class AgentEngine(
                     },
                     onError = { /* overlay buttons still available */ }
                 )
-            }, 1600)
+            }, listenDelayMs)
         }
         synchronized(lock) {
             val end = System.currentTimeMillis() + 30000
@@ -321,7 +420,14 @@ class AgentEngine(
      * and permission may be missing). Null = user did not pick: abort.
      */
     private fun resolveContact(spoken: String): ResolvedContact? {
-        val resolution = try {
+        val cached = speculativeContact?.takeIf {
+            it.first == spoken.lowercase() &&
+                SystemClock.elapsedRealtime() - speculativeContactAtMs < 15000
+        }
+        val resolution = if (cached != null) {
+            LogBus.log("Contact '$spoken' from speculative partial cache")
+            cached.second
+        } else try {
             DeviceContacts.resolve(ctx, spoken)
         } catch (e: Exception) {
             LogBus.log("Contact resolve failed: ${e.message}")
@@ -404,7 +510,7 @@ class AgentEngine(
                     pushUndo("tap ${cmd.text}") {
                         AgentAccessibilityService.instance?.back() == true
                     }
-                    settle(1500)
+                    settle(1000)
                 } else {
                     voice.speak("${cmd.text} screen la illa machi")
                 }
@@ -431,7 +537,7 @@ class AgentEngine(
                     pushUndo("open ${cmd.appName}") {
                         AgentAccessibilityService.instance?.home() == true
                     }
-                    settle(3000)
+                    settle(2500)
                 } else {
                     voice.speak("${cmd.appName} app kandupidikka mudiyala machi")
                 }
@@ -467,10 +573,10 @@ class AgentEngine(
             }
             is AgentCommand.HealthCheck -> healthCheck()
 
-            is AgentCommand.Multi -> cmd.parts.forEach {
+            is AgentCommand.Multi -> cmd.parts.forEachIndexed { index, part ->
                 checkAlive()
-                execute(it, routineDepth)
-                settle(1500)
+                execute(part, routineDepth)
+                if (index < cmd.parts.lastIndex) settle(1200)
             }
             is AgentCommand.CallContact -> {
                 val resolved = resolveContact(cmd.name) ?: return
@@ -581,7 +687,7 @@ class AgentEngine(
             .split(Regex("(?i)\\s+(?:apram|then|aduthu)\\s+|\\s*;\\s*|\\n"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        for (step in steps) {
+        for ((index, step) in steps.withIndex()) {
             checkAlive()
             val stepCmd = CommandParser.parse(step)
             if (stepCmd is AgentCommand.Unknown) {
@@ -589,7 +695,7 @@ class AgentEngine(
                 continue
             }
             execute(stepCmd, routineDepth + 1)
-            settle(1500)
+            if (index < steps.lastIndex) settle(1200)
         }
         voice.speak("$name routine mudinjidhu machi")
     }
@@ -641,14 +747,24 @@ class AgentEngine(
             voice.speak("WhatsApp open aagala machi"); return
         }
         waitForPackage("com.whatsapp", 10000)
-        settle(3000)
+        // Proceed the moment a popup or the search entry exists,
+        // instead of waiting for the whole screen to go quiet.
+        s.waitForAnyText(
+            listOf("Not now", "Later", "Skip", "Continue",
+                "Search", "Search\u2026", "Ask Meta AI or Search"),
+            3000
+        ) { alive() }
+        checkAlive()
         // Dismiss common popups.
         s.clickAnyOf(listOf("Not now", "Later", "Skip", "Continue"))
-        settle(1200)
-
         // Open search (icon description varies by version/language).
-        val searched = s.clickAnyOf(listOf("Search", "Search…", "Ask Meta AI or Search"))
-        settle(if (searched) 2000 else 800)
+        val searched = clickAnyOfWhenReady(
+            s, listOf("Search", "Search\u2026", "Ask Meta AI or Search"), 2000
+        )
+        if (searched) {
+            s.waitForEditable("search", 2000) { alive() }
+            checkAlive()
+        }
         if (!s.typeIntoField(contact, "search")) {
             // Maybe already in a chat list without search field; try tapping contact directly.
             if (!s.clickText(contact)) {
@@ -656,16 +772,15 @@ class AgentEngine(
                 return
             }
         } else {
-            // Wait for the contact row itself, not a fixed delay.
-            waitForText(contact, 6000)
-            settle(1500)
-            if (!s.clickText(contact)) {
+            // Wait for the contact row itself, then tap immediately.
+            if (!waitForText(contact, 6000) || !s.clickText(contact)) {
                 voice.speak("$contact list la illa machi, peru correct-a sollu")
                 return
             }
         }
-        settle(2500)
-        // Type into the message box.
+        // Type as soon as the message box exists.
+        s.waitForEditable("message", 2500) { alive() }
+        checkAlive()
         val typed = s.typeIntoField(message, "message") || s.typeIntoField(message)
         if (!typed) {
             voice.speak("Message box illa machi")
@@ -674,13 +789,12 @@ class AgentEngine(
         pushUndo("WhatsApp draft") {
             AgentAccessibilityService.instance?.typeIntoField("", "message") == true
         }
-        settle(1200)
         if (!confirm("$contact ku '$message' anupava machi? Aama illa nu sollu, illa button press pannu")) {
             voice.speak("Seri machi, anupala. Message box la irukku, neeye paathu anupu")
             return
         }
         checkAlive()
-        val sent = s.clickAnyOf(listOf("Send", "Send message"))
+        val sent = clickAnyOfWhenReady(s, listOf("Send", "Send message"), 1500)
         if (sent) {
             PrivacyLog.record(ctx, "whatsapp_send", "WhatsApp")
             pushUndo("WhatsApp message to $contact") { false } // cannot unsend
@@ -696,13 +810,20 @@ class AgentEngine(
             voice.speak("Zomato open aagala machi"); return
         }
         waitForPackage("com.application.zomato", 12000)
-        settle(4000)
+        s.waitForTextOrEditable(
+            listOf("Skip", "Not now", "Later", "Allow", "Continue", "Got it",
+                "Search", "Search for", "Restaurant name, cuisine, or a dish"),
+            timeoutMs = 4000
+        ) { alive() }
+        checkAlive()
         s.clickAnyOf(listOf("Skip", "Not now", "Later", "Allow", "Continue", "Got it"))
-        settle(1500)
 
-        // Tap search bar, type dish.
-        s.clickAnyOf(listOf("Search", "Search for", "Restaurant name, cuisine, or a dish"))
-        settle(2000)
+        // Tap search bar, type dish as soon as the field exists.
+        clickAnyOfWhenReady(
+            s, listOf("Search", "Search for", "Restaurant name, cuisine, or a dish"), 2000
+        )
+        s.waitForEditable("search", 2000) { alive() }
+        checkAlive()
         if (!s.typeIntoField(dish, "search")) {
             if (!s.typeIntoField(dish)) {
                 voice.speak("Search box illa machi, location set pannirukkiya nu paaru")
@@ -710,20 +831,19 @@ class AgentEngine(
             }
         }
         waitForText(dish, 6000)
-        settle(2500)
         // Tap first matching dish/restaurant result.
         if (!s.clickText(dish)) {
             s.scrollForward()
-            settle(1800)
+            waitForText(dish, 1800)
             if (!s.clickText(dish) && !VisionFallback.onTapMiss(s, dish)) {
                 voice.speak("$dish results vandhirukku machi, screen paathu select pannu")
                 return
             }
         }
-        settle(4000)
-        // Try ADD button if visible.
+        // ADD / customisation sheet: act the moment either appears.
+        s.waitForAnyText(listOf("ADD", "Add", "ADD +", "Add item", "Continue"), 4000) { alive() }
+        checkAlive()
         val added = s.clickAnyOf(listOf("ADD", "Add", "ADD +"))
-        settle(2000)
         // Customisation sheet may appear; never auto-confirm paid extras blindly.
         if (s.findNode("Add item") != null || s.findNode("Continue") != null) {
             voice.speak("Options vandhirukku machi, screen paathu select pannu. Payment varaikkum naan poga maaten")
@@ -734,8 +854,9 @@ class AgentEngine(
                 AgentAccessibilityService.instance?.back() == true
             }
             if (confirm("$dish cart la add panniten. Cart open pannava machi? Payment neeye dhaan pannanum")) {
-                s.clickAnyOf(listOf("View cart", "Go to cart", "Cart", "Proceed"))
-                settle(2500)
+                clickAnyOfWhenReady(
+                    s, listOf("View cart", "Go to cart", "Cart", "Proceed"), 2500
+                )
                 voice.speak("Cart ready machi. Order place panna payment neeye confirm pannu, naan stop pandren")
             } else {
                 voice.speak("Seri machi, cart la irukku")
@@ -753,9 +874,14 @@ class AgentEngine(
             voice.speak("ChatGPT app illa machi, install pannirukkiya nu paaru"); return
         }
         waitForPackage("com.openai.chatgpt", 12000)
-        settle(4000)
+        s.waitForTextOrEditable(
+            listOf("Continue", "Skip", "Not now", "Get started", "Log in later"),
+            timeoutMs = 4000
+        ) { alive() }
+        checkAlive()
         s.clickAnyOf(listOf("Continue", "Skip", "Not now", "Get started", "Log in later"))
-        settle(1500)
+        s.waitForEditable(null, 2000) { alive() }
+        checkAlive()
         val before = s.screenTexts().toSet()
 
         val typed = s.typeIntoField(question, "message") ||
@@ -764,8 +890,7 @@ class AgentEngine(
             voice.speak("ChatGPT la type panna box illa machi, login pannirukkiya nu paaru")
             return
         }
-        settle(1200)
-        val sent = s.clickAnyOf(listOf("Send", "Send message", "Submit"))
+        val sent = clickAnyOfWhenReady(s, listOf("Send", "Send message", "Submit"), 2000)
         if (!sent) {
             voice.speak("Send button theriyala machi")
             return

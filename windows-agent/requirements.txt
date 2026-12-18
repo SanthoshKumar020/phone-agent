@@ -13,3 +13,7 @@
 #
 # Richer CPU/RAM/battery readings:
 # psutil>=5.9
+#
+# LAST-resort coordinate click/type/scroll, only when UIA patterns AND
+# Win32 messages both fail (the reply's "via" says so). Optional:
+# pyautogui>=0.9.54; sys_platform == "win32"

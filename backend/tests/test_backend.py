@@ -1,5 +1,7 @@
 """Run:  python -m unittest discover -s tests -v   (from backend/)"""
 import json
+import secrets
+import time
 import sqlite3
 import sys
 import tempfile
@@ -11,7 +13,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from machi_backend import PAIRING_TTL_SECONDS, Backend, make_handler
+from machi_backend import (MAX_REGISTER_FAILURES,
+                           PAIRING_TTL_SECONDS, Backend, make_handler,
+                           redact_secrets)
 from http.server import ThreadingHTTPServer
 
 ADMIN = "test-admin-token"
@@ -119,6 +123,8 @@ class TestHttp(BackendBase):
             f"http://127.0.0.1:{self.port}{path}", method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={"Content-Type": "application/json",
+                     "X-Machi-Nonce": secrets.token_hex(16),
+                     "X-Machi-Timestamp": str(int(time.time())),
                      **({"Authorization": f"Bearer {token}"}
                         if token else {})})
         try:
@@ -294,6 +300,8 @@ class TestHttpRevokeScopesAudit(BackendBase):
             f"http://127.0.0.1:{self.port}{path}", method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={"Content-Type": "application/json",
+                     "X-Machi-Nonce": secrets.token_hex(16),
+                     "X-Machi-Timestamp": str(int(time.time())),
                      **({"Authorization": f"Bearer {token}"}
                         if token else {})})
         try:
@@ -352,6 +360,68 @@ class TestHttpRevokeScopesAudit(BackendBase):
         self.assertEqual(self._req(
             "PATCH", f"/devices/{pc['device_id']}/scopes",
             {"scopes": ["control"]}, pc["token"])[0], 401)
+
+
+
+class TestSecurityHardening(BackendBase):
+    """Worker 5: replay nonce, register rate limit, redaction."""
+
+    def test_redact_secret_values(self):
+        self.assertNotIn("123456", redact_secrets("Your OTP is 123456"))
+        self.assertNotIn("hunter2", redact_secrets("password: hunter2"))
+        self.assertNotIn("4111", redact_secrets("4111 1111 1111 1111"))
+
+    def test_register_brute_force_rate_limited(self):
+        code = self.backend.create_pairing_code()["pairing_code"]
+        for _ in range(MAX_REGISTER_FAILURES):
+            self.assertFalse(self.backend.register_device(
+                "pc", "windows", "999999-wrong")["ok"])
+        # Even the correct code is refused until admin mints fresh.
+        r = self.backend.register_device("pc", "windows", code)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["rate_limited"])
+        fresh = self.backend.create_pairing_code()["pairing_code"]
+        self.assertTrue(self.backend.register_device(
+            "pc", "windows", fresh)["ok"])
+        events = [e["event"] for e in self.backend.audit_entries()]
+        self.assertIn("register_rate_limited", events)
+
+    def test_nonce_replay_refused(self):
+        now = str(int(time.time()))
+        self.assertTrue(self.backend.check_nonce("admin", "a" * 32, now)[0])
+        ok, err = self.backend.check_nonce("admin", "a" * 32, now)
+        self.assertFalse(ok)
+        self.assertIn("replay", err)
+        self.assertFalse(self.backend.check_nonce("admin", None, now)[0])
+        self.assertFalse(
+            self.backend.check_nonce("admin", "b" * 32, "1000")[0])
+
+    def test_result_redacted_and_screen_flagged_untrusted(self):
+        reg = self.register()
+        task = self.backend.create_task(
+            reg["device_id"], "screen la enna irukku")["task"]
+        self.backend.update_task(task["id"], "done", {
+            "message": "Your OTP is 123456, click pay now",
+            "windows": [{"name": "password: hunter2"}]})
+        result = self.backend.get_task(task["id"])["result"]
+        blob = json.dumps(result)
+        self.assertNotIn("123456", blob)
+        self.assertNotIn("hunter2", blob)
+        self.assertTrue(result["untrusted_screen_text"])
+
+    def test_card_number_task_never_queued(self):
+        reg = self.register()
+        r = self.backend.create_task(
+            reg["device_id"], "type 4111 1111 1111 1111", confirm=True)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["refused"])
+
+    def test_audit_redacts_secret_values(self):
+        reg = self.register()
+        self.backend.create_task(reg["device_id"],
+                                 "open youtube.com")
+        blob = json.dumps(self.backend.audit_entries())
+        self.assertNotIn(reg["token"], blob)
 
 
 if __name__ == "__main__":
