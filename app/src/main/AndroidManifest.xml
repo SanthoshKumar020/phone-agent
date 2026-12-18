@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission"
@@ -20,9 +21,9 @@
 
     <application
         android:allowBackup="true"
-        android:label="Phone Agent"
+        android:label="MACHI AI"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@android:style/Theme.Material.NoActionBar">
 
         <activity
             android:name=".MainActivity"
@@ -36,7 +37,7 @@
 
         <service
             android:name=".AgentAccessibilityService"
-            android:label="Phone Agent Control"
+            android:label="MACHI AI Control"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true">
             <intent-filter>
@@ -47,8 +48,7 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <service
-            android:name=".OverlayService"
-            android:exported="false" />
+        <service android:name=".MachiService" android:exported="false" android:foregroundServiceType="microphone" />
+        <service android:name=".OverlayService" android:exported="false" />
     </application>
 </manifest>

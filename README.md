@@ -48,3 +48,5 @@ Or open the folder in Android Studio and press Run.
   Speak app names clearly: "WhatsApp", "Zomato", "ChatGPT".
 - Keep the phone unlocked while commanding. Banking/payment apps may
   block accessibility control — that is by design, do those yourself.
+# MACHI AI
+Hey Machi wake word, dark UI, foreground service. Phase1-3. See AUDIT.md. Porcupine: console.picovoice.ai train Hey Machi, download .ppn, add key in settings (never commit).

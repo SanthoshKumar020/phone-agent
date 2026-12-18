@@ -64,13 +64,13 @@ class MainActivity : Activity() {
         val acc = AgentAccessibilityService.instance != null
         val overlay = Settings.canDrawOverlays(this)
         statusView.text = buildString {
-            appendLine("Phone Agent — voice control")
+            appendLine("MACHI AI — Hey Machi")
             appendLine()
             appendLine("${if (mic) "✓" else "✕"} 1. Mic permission")
             appendLine("${if (acc) "✓" else "✕"} 2. Accessibility (tap/type control)")
-            appendLine("${if (overlay) "✓" else "✕"} 3. Floating bubble permission")
+            appendLine("State: ${MachiStatus.state}  Last: ${MachiStatus.lastCommand}")
             appendLine()
-            append("Ellame ✓ aana, bubble start panni 🎤 tap panni pesu.")
+            append("Start MACHI, apram Hey Machi sollu.")
         }
     }
 
@@ -89,9 +89,9 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 48, 40, 48)
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#070B18"))
         }
-        statusView = TextView(this).apply { textSize = 17f; setTextColor(Color.parseColor("#18171D")) }
+        statusView = TextView(this).apply { textSize = 17f; setTextColor(Color.parseColor("#E6F6FF")) }
         root.addView(statusView)
 
         root.addView(bigButton("1. Mic permission kodu") {
@@ -103,20 +103,14 @@ class MainActivity : Activity() {
                 "Installed apps → Phone Agent Control → ON pannu",
                 Toast.LENGTH_LONG).show()
         })
-        root.addView(bigButton("3. Floating bubble permission kodu") {
+        root.addView(bigButton("3. Battery optimise OFF (settings)") {
             startActivity(
                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:$packageName"))
             )
         })
-        root.addView(bigButton("🎤 Bubble start pannu") {
-            if (!Settings.canDrawOverlays(this)) {
-                Toast.makeText(this, "First bubble permission kodu machi", Toast.LENGTH_SHORT).show()
-            } else {
-                startService(Intent(this, OverlayService::class.java))
-                Toast.makeText(this, "Bubble vandhiruchu. Tap panni pesu!", Toast.LENGTH_SHORT).show()
-                moveTaskToBack(true)
-            }
+        root.addView(bigButton("▶ Start MACHI (Hey Machi)") {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.POST_NOTIFICATIONS),2); startForegroundService(Intent(this,MachiService::class.java)); Toast.makeText(this,"MACHI standby. Hey Machi sollu!",Toast.LENGTH_LONG).show()
         })
         root.addView(bigButton("🎤 Ippo pesu (test command)") {
             voice.speak("Sollu machi")
@@ -130,12 +124,12 @@ class MainActivity : Activity() {
                 )
             }, 900)
         })
-        root.addView(bigButton("⏹ Stop") { engine.stop() })
+        root.addView(bigButton("⏹ Stop MACHI") { engine.stop(); stopService(Intent(this,MachiService::class.java)) })
 
         val help = TextView(this).apply {
             textSize = 15f
             setPadding(0, 36, 0, 0)
-            setTextColor(Color.parseColor("#353241"))
+            setTextColor(Color.parseColor("#9ADFFF"))
             text = """
                 Example commands:
                 • "WhatsApp la Sopna ku hi message pannu"
