@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Phone Agent</string>
+    <string name="accessibility_description">Lets Phone Agent tap, type and scroll on your phone when you give a voice command. It asks before sending messages or ordering. It never enters OTP, passwords or payment details.</string>
+</resources>
