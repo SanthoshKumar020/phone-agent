@@ -647,13 +647,20 @@ class AgentAccessibilityService : AccessibilityService() {
         val q = normalizeKey(query)
         if (q.isEmpty()) return null
         repeat(2) { attempt ->
-            snapshot()
-            val exact = (byLabel[q].orEmpty() + byDesc[q].orEmpty())
+            val snaps = snapshot()
+            val exactSnaps = (byLabel[q].orEmpty() + byDesc[q].orEmpty())
                 .filter { !it.password && !it.editable }.distinct()
-                .sortedWith(
-                    compareByDescending<NodeSnapshot> { it.clickable }
-                        .thenByDescending { it.area }
-                )
+            // Rank through RecoveryLogic: avatar/profile-photo nodes
+            // (clickable, square, left edge, desc == contact name) are
+            // excluded so an exact tap can never open the photo popup
+            // instead of the chat/channel row. Wide row > title text.
+            val rankedNodes = RecoveryLogic.rankExactCandidates(
+                exactSnaps.map { it.toScreenNode() }, query,
+                resources.displayMetrics.widthPixels
+            )
+            val byKey = exactSnaps.associateBy { it.toScreenNode() }
+            val exact = rankedNodes.mapNotNull { byKey[it] }
+                .ifEmpty { exactSnaps }
             val hit = exact.firstOrNull { revalidate(it.node) }
             if (hit != null) return hit
             if (exact.isNotEmpty() && attempt == 0) {
@@ -691,6 +698,148 @@ class AgentAccessibilityService : AccessibilityService() {
         for (q in queries) if (clickExactText(q)) return true
         return false
     }
+
+    // ------------------------------------------------------- self-recovery
+
+    private fun NodeSnapshot.toScreenNode(): RecoveryLogic.ScreenNode =
+        RecoveryLogic.ScreenNode(
+            label = label, desc = desc, resourceId = resourceId,
+            className = className,
+            left = bounds.left, top = bounds.top,
+            right = bounds.right, bottom = bounds.bottom,
+            clickable = clickable, editable = editable
+        )
+
+    /** Current screen as pure nodes for RecoveryLogic decisions. */
+    fun screenNodes(): List<RecoveryLogic.ScreenNode> =
+        snapshot().filter { !it.password }.map { it.toScreenNode() }
+
+    fun screenWidthPx(): Int = resources.displayMetrics.widthPixels
+
+    /** Classify the WhatsApp screen (chat / profile popup / search…). */
+    fun whatsAppScreenState(contact: String): RecoveryLogic.WhatsAppScreen =
+        RecoveryLogic.classifyWhatsApp(screenNodes(), contact, screenWidthPx())
+
+    /**
+     * Tap [contact]'s chat row at its TEXT AREA (middle band of the
+     * screen at the title's height) with a gesture — never the avatar
+     * on the left, whose tap opens the profile-photo popup. Gesture
+     * first because ACTION_CLICK on a mis-ranked node is exactly how
+     * the popup happened; the wide row's ACTION_CLICK is the fallback.
+     */
+    fun clickChatRowTextArea(contact: String, attempt: Int = 0): Boolean {
+        val snaps = snapshot().filter { !it.password }
+        val candidates = RecoveryLogic.rankChatRowCandidates(
+            snaps.map { it.toScreenNode() }, contact, screenWidthPx()
+        )
+        if (candidates.isEmpty()) {
+            LogBus.log("Chat row not found for '$contact' (avatar-only or absent)")
+            return false
+        }
+        val byKey = snaps.associateBy { it.toScreenNode() }
+        for (candidate in candidates) {
+            val snap = byKey[candidate] ?: continue
+            if (!revalidate(snap.node)) continue
+            val (x, y) = RecoveryLogic.chatRowTapPoint(
+                candidate, screenWidthPx(), attempt
+            )
+            LogBus.log(
+                "Tap chat row text area '$contact' at (${x.toInt()},${y.toInt()})" +
+                    " attempt $attempt"
+            )
+            if (tapAt(x, y)) return true
+            // Gesture dispatch refused: ACTION_CLICK only on a wide
+            // row, never on a small/avatar-like node.
+            if (snap.clickable && snap.bounds.width() >= screenWidthPx() * 0.6 &&
+                clickNodeInternal(snap.node, prevalidated = true)
+            ) {
+                markDirty()
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Tap the message/chat quick-action inside the WhatsApp profile
+     * popup, if present. Returns false when the popup has no such
+     * action (caller then presses Back and retries the row).
+     */
+    fun clickPopupMessageAction(): Boolean {
+        val snaps = snapshot().filter { !it.password }
+        val action = RecoveryLogic.popupMessageAction(
+            snaps.map { it.toScreenNode() }, screenWidthPx()
+        ) ?: return false
+        val snap = snaps.associateBy { it.toScreenNode() }[action] ?: return false
+        val ok = clickNodeInternal(snap.node, prevalidated = false)
+        LogBus.log("Tap popup message action -> $ok")
+        if (ok) markDirty()
+        return ok
+    }
+
+    fun hasPopupMessageAction(): Boolean =
+        RecoveryLogic.popupMessageAction(screenNodes(), screenWidthPx()) != null
+
+    /** Classify the YouTube screen (playing / results / channel…). */
+    fun youTubeScreenState(query: String): RecoveryLogic.YouTubeScreen =
+        RecoveryLogic.classifyYouTube(screenNodes(), query)
+
+    fun hasLatestSection(): Boolean =
+        RecoveryLogic.latestSectionY(screenNodes()) != null
+
+    fun hasViewChannel(): Boolean =
+        RecoveryLogic.hasViewChannel(screenNodes())
+
+    /**
+     * Tap the first video at/below [belowY]: title text area first
+     * (gesture at the middle band, title height — lands on the card),
+     * then wide clickable cards. Returns the tapped label or null.
+     */
+    fun clickFirstVideoBelow(belowY: Int, query: String): String? {
+        val snaps = snapshot().filter { !it.password }
+        val nodes = snaps.map { it.toScreenNode() }
+        val byKey = snaps.associateBy { it.toScreenNode() }
+        val dm = resources.displayMetrics
+        val titles = RecoveryLogic.rankVideoTitleCandidates(
+            nodes, query, dm.widthPixels, belowY
+        )
+        for (title in titles) {
+            val snap = byKey[title] ?: continue
+            if (!revalidate(snap.node)) continue
+            val (x, y) = RecoveryLogic.videoTapPoint(title, dm.widthPixels)
+            LogBus.log("Tap video title '${title.label.take(60)}' at (${x.toInt()},${y.toInt()})")
+            if (tapAt(x, y)) return title.label
+        }
+        val cards = RecoveryLogic.rankVideoCardCandidates(
+            nodes, query, dm.widthPixels, dm.heightPixels, belowY
+        )
+        for (card in cards) {
+            val snap = byKey[card] ?: continue
+            if (!revalidate(snap.node)) continue
+            val (x, y) = RecoveryLogic.videoTapPoint(card, dm.widthPixels)
+            LogBus.log("Tap video card '${card.label.take(60)}' at (${x.toInt()},${y.toInt()})")
+            if (tapAt(x, y)) return card.label.ifEmpty { "video" }
+            if (clickNodeInternal(snap.node, prevalidated = true)) {
+                markDirty()
+                return card.label.ifEmpty { "video" }
+            }
+        }
+        LogBus.log("No video candidate below y=$belowY for '$query'")
+        return null
+    }
+
+    /** Tap the first video under the "Latest from …" header. */
+    fun clickLatestVideo(query: String): String? {
+        val y = RecoveryLogic.latestSectionY(screenNodes()) ?: return null
+        return clickFirstVideoBelow(y, query)
+    }
+
+    /** Public predicate wait for recovery verification loops. */
+    fun waitUntil(
+        timeoutMs: Long,
+        shouldContinue: () -> Boolean = { true },
+        predicate: () -> Boolean
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue, predicate)
 
     // ---------------------------------------------------------------- type
 
@@ -868,39 +1017,8 @@ class AgentAccessibilityService : AccessibilityService() {
      * Navigation tabs, buttons and the channel header are excluded.
      * Returns the tapped label, or null if nothing video-like exists.
      */
-    fun clickFirstVideo(): String? {
-        val excluded = setOf(
-            "home", "shorts", "subscriptions", "library", "you", "videos",
-            "playlists", "community", "about", "search", "subscribe",
-            "subscribed", "join", "more", "share", "download", "save",
-            "notifications", "create", "history", "watch later", "trending"
-        )
-        val dm = resources.displayMetrics
-        val candidates = snapshot().filter { snap ->
-            snap.clickable && !snap.editable && !snap.password &&
-                snap.bounds.width() > dm.widthPixels * 0.45 &&
-                snap.bounds.height() > dm.heightPixels * 0.05 &&
-                snap.normLabel.length >= 12 &&
-                snap.normLabel !in excluded &&
-                excluded.none { snap.normLabel == it }
-        }
-        val ranked = candidates.sortedWith(
-            compareByDescending<NodeSnapshot> {
-                it.normLabel.contains("views") || it.normLabel.contains("ago") ||
-                    Regex("\\b\\d+:\\d{2}\\b").containsMatchIn(it.label)
-            }.thenBy { it.bounds.top }
-                .thenByDescending { it.area }
-        )
-        for (snap in ranked) {
-            if (clickNodeInternal(snap.node, prevalidated = false)) {
-                LogBus.log("Tap first video '${snap.label.take(60)}'")
-                markDirty()
-                return snap.label
-            }
-        }
-        LogBus.log("No video-like row found")
-        return null
-    }
+    fun clickFirstVideo(query: String = ""): String? =
+        clickFirstVideoBelow(0, query)
 
     // -------------------------------------------------------------- scroll
 
@@ -1051,7 +1169,12 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun back(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+    fun back(): Boolean {
+        val ok = performGlobalAction(GLOBAL_ACTION_BACK)
+        LogBus.log("Back -> $ok")
+        if (ok) markDirty()
+        return ok
+    }
     fun home(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
     fun recents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
     fun notifications(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)

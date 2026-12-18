@@ -7,7 +7,7 @@ package com.santhosh.phoneagent
  *
  * Run (JVM, no device):
  *   kotlinc -cp android.jar -d /tmp/classes.jar \
- *     app/src/main/java/com/santhosh/phoneagent/{CommandParser,ContactResolver,Core,Security}.kt \
+ *     app/src/main/java/com/santhosh/phoneagent/{CommandParser,ContactResolver,Core,Security,RecoveryLogic}.kt \
  *     tests/ReliabilityTest.kt
  *   java -cp /tmp/classes.jar:android.jar:kotlin-stdlib.jar \
  *     com.santhosh.phoneagent.ReliabilityTestKt
@@ -135,6 +135,38 @@ fun main() {
     rcheck("memory-recall", parse("enna nyabagam irukku") == AgentCommand.MemoryRecall)
     rcheck("memory-forget", parse("marandhudu address") == AgentCommand.MemoryForget("address"))
     rcheck("search-tanglish", parse("google la python jobs search pannu") is AgentCommand.WebSearch)
+    // Chrome bug: whole command was searched. App + open-panni + nu
+    // scaffolding must strip, query only.
+    for ((utterance, expected) in listOf(
+        "Chrome open panni new tamil movies lists nu" to
+            AgentCommand.WebSearch("new tamil movies list"),
+        "chrome open pannu adhula new tamil movies list nu search pannu" to
+            AgentCommand.WebSearch("new tamil movies list"),
+        "chrome la python jobs search pannu" to
+            AgentCommand.WebSearch("python jobs"),
+        "google la python jobs search pannu" to
+            AgentCommand.WebSearch("python jobs"),
+        "google open panni best biryani near me nu thedu" to
+            AgentCommand.WebSearch("best biryani near me"),
+        "open chrome and search new tamil movies list" to
+            AgentCommand.WebSearch("new tamil movies list"),
+        "new tamil movies list nu chrome la search pannu" to
+            AgentCommand.WebSearch("new tamil movies list"),
+        "browser open panni weather tomorrow nu" to
+            AgentCommand.WebSearch("weather tomorrow"),
+        "chrome la how to open bank account nu search pannu" to
+            AgentCommand.WebSearch("how to open bank account"),
+        "search pannu new tamil movies lists" to
+            AgentCommand.WebSearch("new tamil movies list"),
+        "search new tamil movies list" to
+            AgentCommand.WebSearch("new tamil movies list")
+    )) {
+        rcheck("websearch-variant[$utterance]", parse(utterance) == expected)
+    }
+    rcheck("chrome-open-stays-app", parse("chrome open pannu") ==
+        AgentCommand.OpenApp("Chrome"))
+    rcheck("chrome-bare-open-app", parse("open chrome") ==
+        AgentCommand.OpenApp("Chrome"))
     rcheck("share", parse("share hello machi") == AgentCommand.ShareText("hello machi"))
     rcheck("multi-apram", (parse("YouTube open pannu apram scroll pannu")
         as AgentCommand.Multi).parts.size == 2)
@@ -279,6 +311,247 @@ fun main() {
     rcheck("needs-confirm-open-no", !Security.needsConfirm(AgentCommand.OpenApp("YouTube")))
     rcheck("needs-confirm-laptop",
         Security.needsConfirm(AgentCommand.LaptopCommand("chrome open pannu")))
+
+    // ---------- Self-recovery: WhatsApp avatar popup ----------
+    // Screenshot 19 Dec 02:59: exact-name tap hit the avatar, profile
+    // photo popup opened, flow stuck. Avatar must never rank, tap
+    // point must be the row text area, popup must classify + recover.
+    fun node(
+        label: String = "", desc: String = "", id: String = "",
+        cls: String = "", l: Int = 0, t: Int = 0, r: Int = 0, b: Int = 0,
+        clickable: Boolean = false, editable: Boolean = false
+    ) = RecoveryLogic.ScreenNode(label, desc, id, cls, l, t, r, b, clickable, editable)
+    val W = 1080
+    val avatar = node(desc = "SanRemes", cls = "android.widget.ImageView",
+        l = 24, t = 400, r = 174, b = 550, clickable = true)
+    val title = node(label = "SanRemes", cls = "android.widget.TextView",
+        l = 210, t = 420, r = 520, b = 480)
+    val row = node(label = "SanRemes", cls = "android.view.ViewGroup",
+        l = 0, t = 380, r = 1080, b = 580, clickable = true)
+    val snippet = node(label = "...WhatsApp la Sopna ku hi message pannu",
+        l = 210, t = 490, r = 900, b = 545)
+    rcheck("recovery-avatar-detected", RecoveryLogic.isAvatarLike(avatar, W))
+    rcheck("recovery-title-not-avatar", !RecoveryLogic.isAvatarLike(title, W))
+    rcheck("recovery-row-not-avatar", !RecoveryLogic.isAvatarLike(row, W))
+    val ranked = RecoveryLogic.rankChatRowCandidates(
+        listOf(avatar, snippet, title, row), "SanRemes", W)
+    rcheck("recovery-avatar-never-ranked", avatar !in ranked)
+    rcheck("recovery-snippet-never-ranked", snippet !in ranked)
+    rcheck("recovery-wide-row-first", ranked.firstOrNull() == row)
+    val rankedNoRow = RecoveryLogic.rankChatRowCandidates(
+        listOf(avatar, title), "SanRemes", W)
+    rcheck("recovery-title-only-candidate", rankedNoRow == listOf(title))
+    for (attempt in 0..2) {
+        val (x, y) = RecoveryLogic.chatRowTapPoint(title, W, attempt)
+        rcheck("recovery-tap-text-area-$attempt",
+            RecoveryLogic.tapXInSafeBand(x, W) && x > avatar.right &&
+                y.toInt() == title.centerY)
+    }
+    val retryXs = (0..2).map { RecoveryLogic.chatRowTapPoint(title, W, it).first }
+    rcheck("recovery-retry-tap-shifts", retryXs.distinct().size == 3)
+    // Exact-tap ranking (YouTube channel etc.) also excludes avatar.
+    rcheck("recovery-exact-excludes-avatar",
+        RecoveryLogic.rankExactCandidates(listOf(avatar, title), "SanRemes", W)
+            .firstOrNull() == title)
+    // Popup screen as in the screenshot: search behind, big photo,
+    // message + info icons, no message box.
+    val popupNodes = listOf(
+        node(label = "SanRemes", cls = "android.widget.EditText",
+            id = "com.whatsapp:id/search_input", l = 120, t = 90, r = 820, b = 190,
+            editable = true),
+        node(label = "Chats", l = 48, t = 430, r = 200, b = 490),
+        node(label = "SanRemes", cls = "android.widget.TextView",
+            l = 130, t = 560, r = 420, b = 620),
+        node(desc = "SanRemes", cls = "android.widget.ImageView",
+            id = "com.whatsapp:id/profile_photo",
+            l = 110, t = 540, r = 970, b = 1400, clickable = true),
+        node(desc = "Message", cls = "android.widget.ImageButton",
+            l = 330, t = 1430, r = 450, b = 1550, clickable = true),
+        node(desc = "Info", cls = "android.widget.ImageButton",
+            l = 640, t = 1430, r = 760, b = 1550, clickable = true)
+    )
+    rcheck("recovery-popup-classified",
+        RecoveryLogic.classifyWhatsApp(popupNodes, "SanRemes", W) ==
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP)
+    rcheck("recovery-popup-message-action",
+        RecoveryLogic.popupMessageAction(popupNodes, W)?.desc == "Message")
+    rcheck("recovery-popup-tap-message-first",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP, 0, true) ==
+            RecoveryLogic.NextAction.TAP_POPUP_MESSAGE)
+    rcheck("recovery-popup-then-back",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP, 1, true) ==
+            RecoveryLogic.NextAction.BACK_AND_RETRY)
+    rcheck("recovery-popup-no-icon-back",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP, 0, false) ==
+            RecoveryLogic.NextAction.BACK_AND_RETRY)
+    rcheck("recovery-bounded-give-up",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP,
+            RecoveryLogic.MAX_CHAT_ATTEMPTS, true) ==
+            RecoveryLogic.NextAction.GIVE_UP)
+    // Chat open / search / chat-list classification.
+    val chatNodes = listOf(
+        node(label = "SanRemes", l = 200, t = 100, r = 500, b = 170),
+        node(desc = "Message", id = "com.whatsapp:id/entry",
+            cls = "android.widget.EditText",
+            l = 40, t = 2100, r = 880, b = 2230, editable = true)
+    )
+    rcheck("recovery-chat-open",
+        RecoveryLogic.classifyWhatsApp(chatNodes, "SanRemes", W) ==
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN)
+    rcheck("recovery-chat-done",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN, 0, false) ==
+            RecoveryLogic.NextAction.DONE)
+    val searchNodes = listOf(
+        node(label = "SanRemes", id = "com.whatsapp:id/search_input",
+            cls = "android.widget.EditText",
+            l = 120, t = 90, r = 820, b = 190, editable = true),
+        avatar, title, snippet
+    )
+    rcheck("recovery-search-results",
+        RecoveryLogic.classifyWhatsApp(searchNodes, "SanRemes", W) ==
+            RecoveryLogic.WhatsAppScreen.SEARCH_RESULTS)
+    rcheck("recovery-search-retry-text",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.SEARCH_RESULTS, 0, false) ==
+            RecoveryLogic.NextAction.RETRY_TEXT_TAP)
+    val homeNodes = listOf(
+        node(desc = "Search", l = 900, t = 90, r = 1020, b = 210, clickable = true),
+        node(label = "Chats", l = 80, t = 2250, r = 240, b = 2320),
+        node(label = "Updates", l = 340, t = 2250, r = 520, b = 2320),
+        node(label = "Calls", l = 820, t = 2250, r = 960, b = 2320)
+    )
+    rcheck("recovery-chat-list-home-not-unknown",
+        RecoveryLogic.classifyWhatsApp(homeNodes, "SanRemes", W) ==
+            RecoveryLogic.WhatsAppScreen.CHAT_LIST)
+    rcheck("recovery-unknown-back-then-give-up",
+        RecoveryLogic.decideWhatsApp(
+            RecoveryLogic.WhatsAppScreen.UNKNOWN, 0, false) ==
+            RecoveryLogic.NextAction.BACK_AND_RETRY &&
+            RecoveryLogic.decideWhatsApp(
+                RecoveryLogic.WhatsAppScreen.UNKNOWN,
+                RecoveryLogic.MAX_CHAT_ATTEMPTS, false) ==
+                RecoveryLogic.NextAction.GIVE_UP)
+    // "Messages" header is not a popup message action.
+    rcheck("recovery-messages-header-not-action",
+        RecoveryLogic.popupMessageAction(
+            listOf(node(label = "Messages", l = 48, t = 300, r = 300, b = 360,
+                clickable = true)), W) == null)
+
+    // ---------- Self-recovery: YouTube Latest shelf ----------
+    // Screenshot: channel card + "Latest from..." video visible, not
+    // tapped, stuck on results. Latest video must rank first, channel
+    // card excluded, playback verified, strategies bounded.
+    val ytResults = listOf(
+        node(label = "VJ Siddhu vlog", id = "com.google.android.youtube:id/search_edit_text",
+            cls = "android.widget.EditText",
+            l = 140, t = 80, r = 900, b = 180, editable = true),
+        node(label = "All", l = 40, t = 220, r = 160, b = 300, clickable = true),
+        node(label = "Filters", desc = "Filters",
+            l = 900, t = 220, r = 1040, b = 300, clickable = true),
+        // Channel card
+        node(label = "VJ Siddhu vlog", cls = "android.view.ViewGroup",
+            l = 0, t = 340, r = 1080, b = 640, clickable = true),
+        node(desc = "VJ Siddhu vlog", cls = "android.widget.ImageView",
+            l = 40, t = 380, r = 220, b = 560, clickable = true),
+        node(label = "Subscribe", l = 760, t = 460, r = 1020, b = 560,
+            clickable = true),
+        node(label = "View channel", l = 40, t = 660, r = 420, b = 740,
+            clickable = true),
+        // Latest shelf
+        node(label = "Latest from VJ Siddhu vlog",
+            l = 40, t = 800, r = 900, b = 880),
+        node(label = "Chennai street food tour full vlog episode",
+            l = 40, t = 1250, r = 1000, b = 1400),
+        node(label = "VJ Siddhu vlog • 120K views • 2 days ago",
+            l = 40, t = 1410, r = 900, b = 1480),
+        node(label = "Older video title that should not win first",
+            l = 40, t = 1900, r = 1000, b = 2050)
+    )
+    rcheck("yt-results-classified",
+        RecoveryLogic.classifyYouTube(ytResults, "VJ Siddhu vlog") ==
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS)
+    rcheck("yt-latest-section-found",
+        RecoveryLogic.latestSectionY(ytResults) == 880)
+    rcheck("yt-view-channel-found", RecoveryLogic.hasViewChannel(ytResults))
+    val ytTitles = RecoveryLogic.rankVideoTitleCandidates(
+        ytResults, "VJ Siddhu vlog", W,
+        RecoveryLogic.latestSectionY(ytResults)!!)
+    rcheck("yt-latest-video-first",
+        ytTitles.firstOrNull()?.label ==
+            "Chennai street food tour full vlog episode")
+    rcheck("yt-views-line-not-title",
+        ytTitles.none { it.label.contains("views") })
+    rcheck("yt-channel-name-not-title",
+        ytTitles.none { it.normLabel == "vj siddhu vlog" })
+    val ytCards = RecoveryLogic.rankVideoCardCandidates(
+        ytResults, "VJ Siddhu vlog", W, 2400, 0)
+    rcheck("yt-channel-card-excluded",
+        ytCards.none { it.normLabel == "vj siddhu vlog" })
+    rcheck("yt-decide-latest-first",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 0,
+            hasLatest = true, hasViewChannel = true, channelRequest = true) ==
+            RecoveryLogic.YouTubeAction.TAP_LATEST_VIDEO)
+    rcheck("yt-decide-view-channel-second",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 1,
+            hasLatest = true, hasViewChannel = true, channelRequest = true) ==
+            RecoveryLogic.YouTubeAction.TAP_VIEW_CHANNEL_THEN_VIDEOS)
+    rcheck("yt-decide-no-latest-channel",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 0,
+            hasLatest = false, hasViewChannel = false, channelRequest = true) ==
+            RecoveryLogic.YouTubeAction.TAP_CHANNEL_THEN_VIDEOS)
+    rcheck("yt-decide-bounded",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS,
+            RecoveryLogic.MAX_YOUTUBE_ATTEMPTS,
+            hasLatest = true, hasViewChannel = true, channelRequest = true) ==
+            RecoveryLogic.YouTubeAction.GIVE_UP)
+    val ytPlaying = listOf(
+        node(desc = "Pause", l = 480, t = 400, r = 600, b = 520, clickable = true),
+        node(label = "Chennai street food tour full vlog episode",
+            l = 40, t = 700, r = 1000, b = 850),
+        node(desc = "Like", l = 40, t = 900, r = 200, b = 1000, clickable = true),
+        node(desc = "Share", l = 300, t = 900, r = 460, b = 1000, clickable = true),
+        node(label = "Subscribe", l = 700, t = 900, r = 1020, b = 1000,
+            clickable = true)
+    )
+    rcheck("yt-playing-classified",
+        RecoveryLogic.classifyYouTube(ytPlaying, "VJ Siddhu vlog") ==
+            RecoveryLogic.YouTubeScreen.PLAYING)
+    rcheck("yt-playing-done",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.PLAYING, 0,
+            hasLatest = false, hasViewChannel = false, channelRequest = true) ==
+            RecoveryLogic.YouTubeAction.DONE)
+    val ytChannel = listOf(
+        node(label = "VJ Siddhu vlog", l = 300, t = 300, r = 800, b = 380),
+        node(label = "Subscribe", l = 40, t = 500, r = 1040, b = 620,
+            clickable = true),
+        node(label = "Videos", l = 200, t = 700, r = 400, b = 780, clickable = true),
+        node(label = "Playlists", l = 450, t = 700, r = 700, b = 780,
+            clickable = true),
+        node(label = "Community", l = 750, t = 700, r = 1040, b = 780,
+            clickable = true)
+    )
+    rcheck("yt-channel-page-classified",
+        RecoveryLogic.classifyYouTube(ytChannel, "VJ Siddhu vlog") ==
+            RecoveryLogic.YouTubeScreen.CHANNEL_PAGE)
+    rcheck("yt-unknown-back-retry",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.UNKNOWN, 0,
+            hasLatest = false, hasViewChannel = false, channelRequest = true) ==
+            RecoveryLogic.YouTubeAction.BACK_AND_RETRY)
+    val (ytX, ytY) = RecoveryLogic.videoTapPoint(ytTitles.first(), W)
+    rcheck("yt-tap-point-safe-band",
+        RecoveryLogic.tapXInSafeBand(ytX, W) &&
+            ytY.toInt() == ytTitles.first().centerY)
 
     println("RELIABILITY_KOTLIN: $passed passed, $failed failed")
     if (failed > 0) throw AssertionError("$failed reliability checks failed")

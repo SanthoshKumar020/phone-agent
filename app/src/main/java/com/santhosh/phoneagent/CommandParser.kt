@@ -98,7 +98,8 @@ object CommandParser {
             (s.contains("whatsapp") && s.contains(" ku ")) ||
                 s.startsWith("type ") || s.startsWith("ezhudhu ") ||
                 s.startsWith("search ") || s.contains("search pannu") ||
-                s.contains("google la") || s.startsWith("share ") ||
+                s.contains("google la") || s.contains("chrome") ||
+                s.contains("browser") || s.startsWith("share ") ||
                 s.contains("chatgpt") || s.startsWith("remember") ||
                 s.contains("routine save") || s.contains("routine kathuko") ||
                 s.contains("teach routine")
@@ -198,6 +199,11 @@ object CommandParser {
             return AgentCommand.ChatGptAsk(q)
         }
 
+        // ---- Chrome / Google / browser web search ----
+        // "Chrome open panni new tamil movies lists nu" must search
+        // only "new tamil movies list", never the whole command.
+        parseWebSearch(raw, s)?.let { return it }
+
         // ---- Phase 4-9 advanced intents ----
         if (listOf("laptop la","computer la","pc la","laptop","computer").any{s.startsWith(it)} || s.contains("laptop la")||s.contains("computer la")) {
             val cmd=raw.replace(Regex("(?i)\\b(laptop|computer|pc)\\b\\s*(la|le)?")," ").replace(Regex("\\s+")," ").trim()
@@ -250,9 +256,9 @@ object CommandParser {
         // Search raw, not normed s: norm() strips the dot in "youtube.com".
         Regex("(https?://\\S+|www\\.\\S+|\\S+\\.(com|in|org|net))").find(raw.lowercase())?.let{
             var u=it.groupValues[1]; if(!u.startsWith("http"))u="https://$u"; return AgentCommand.OpenWebsite(u)}
-        if (s.startsWith("search ")||s.contains("google la")||s.contains("search pannu")) {
-            var q=raw.replace(Regex("(?i)google la|search pannu|search|thedu")," ").replace(Regex("\\s+")," ").trim()
-            if(q.isNotBlank())return AgentCommand.WebSearch(q)
+        if (s.startsWith("search ")||s.contains("search pannu")||s.contains("thedu")) {
+            val q = cleanSearchQuery(norm(raw))
+            if (q.isNotBlank()) return AgentCommand.WebSearch(q)
         }
         if (s.startsWith("share ")) return AgentCommand.ShareText(raw.substring(6).trim())
 
@@ -439,6 +445,74 @@ object CommandParser {
             recent = recent,
             channel = channelWord || recent
         )
+    }
+
+    /**
+     * Chrome/Google/browser search phrasings — the app name and the
+     * command scaffolding are never part of the query:
+     *  chrome open panni new tamil movies lists nu -> new tamil movies list
+     *  chrome open pannu adhula <query> nu search pannu
+     *  chrome la <query> search pannu / google la <query> thedu
+     *  open chrome and search <query>
+     *  <query> nu chrome la search pannu
+     * Plain "chrome open pannu" (no query) stays OpenApp.
+     */
+    private fun parseWebSearch(raw: String, s: String): AgentCommand? {
+        if (s.startsWith("type ") || s.startsWith("ezhudhu ")) return null
+        val browser = Regex("\\b(chrome|google chrome|browser)\\b").containsMatchIn(s)
+        val googleSearch = s.contains("google la") || s.contains("google le") ||
+            Regex("\\bgoogle\\b.*\\b(search|thedu)\\b").containsMatchIn(s) ||
+            Regex("^google (open|search)\\b").containsMatchIn(s)
+        if (!browser && !googleSearch) return null
+        // A domain is a website open, not a search ("chrome la youtube.com").
+        if (Regex("\\S+\\.(com|in|org|net)\\b").containsMatchIn(raw.lowercase())) return null
+
+        var body = norm(raw)
+        body = body.replace(Regex("\\b(google chrome|chrome|browser|google)\\b"), " ")
+        val query = cleanSearchQuery(body)
+        if (query.isEmpty()) {
+            return if (browser) AgentCommand.OpenApp("Chrome") else null
+        }
+        return AgentCommand.WebSearch(query)
+    }
+
+    /**
+     * Strip command scaffolding from a search query: leading
+     * open-panni/adhula/la/search clusters and trailing
+     * nu/search-pannu/thedu clusters, repeatedly. Internal query
+     * words survive ("how to open bank account nu search pannu" keeps
+     * "how to open bank account"). "lists" -> "list".
+     */
+    private fun cleanSearchQuery(body: String): String {
+        var q = norm(body)
+        if (q in listOf(
+                "open", "open pannu", "open panni", "launch", "search",
+                "search pannu", "thedu", "la", "adhula", ""
+            )
+        ) return ""
+        val lead = Regex(
+            "^(?:machi|please|pls|konjam|open panni|open pannu|open pannunga|open|launch|" +
+                "adhula|athula|adula|adhule|in that|inside|ulla poi|ulla|poi|apram|" +
+                "aduthu|then|and|la|le|search panni|search pannu|search|thedu|thedi)(?: +|$)"
+        )
+        while (true) {
+            val next = q.replace(lead, "").trim()
+            if (next == q) break
+            q = next
+        }
+        // Trailing command cluster, possibly repeated ("nu search pannu").
+        while (true) {
+            val next = q.replace(
+                Regex(
+                    " +(?:nu +)?(?:la +|le +)?(?:search panni|search pannu|search|thedu|thedi|" +
+                        "sollu|sollunga|kaatu|kaatunga|nu)$"
+                ), ""
+            ).trim()
+            if (next == q) break
+            q = next
+        }
+        q = q.replace(Regex("\\blists\\b"), "list")
+        return clean(q)
     }
 
     /**

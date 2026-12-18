@@ -805,49 +805,151 @@ class AgentEngine(
         voice.speak(if (sent) "Anupitachu machi" else "Send button theriyala machi, neeye press pannu")
     }
 
+    /** Back out of a wrong screen/popup and let the tree settle. */
+    private fun recoverByBack(s: AgentAccessibilityService, reason: String) {
+        LogBus.log("Self-recovery: Back ($reason)")
+        s.back()
+        checkAlive()
+        settle(1500, quietMs = 120)
+        checkAlive()
+    }
+
     /**
-     * Open [contact]'s chat: search the contact name only, then tap
-     * the exact-title chat row. Returns false (after speaking) if
-     * the chat could not be opened; the caller must not type the
-     * message in that case.
+     * Open [contact]'s chat with self-recovery. Search the contact
+     * name only, tap the chat row's TEXT AREA (never the avatar —
+     * that opens the profile-photo popup, screenshot 19 Dec 02:59),
+     * then VERIFY the chat actually opened. Profile popup -> tap its
+     * message icon, or Back automatically and retry a different tap
+     * point. Wrong/unknown screen -> Back and retry. Bounded
+     * attempts: it reports failure instead of sitting stuck.
+     * Returns false (after speaking) if the chat could not be opened;
+     * the caller must not type the message in that case.
      */
     private fun openWhatsAppChat(
         s: AgentAccessibilityService,
         contact: String
     ): Boolean {
-        // Already inside this chat (title + message box visible)?
-        if (s.hasEditableStrict(whatsAppMessageHints) &&
-            s.isExactTextVisible(contact)
-        ) return true
+        var announcedRecovery = false
+        for (attempt in 0..RecoveryLogic.MAX_CHAT_ATTEMPTS) {
+            checkAlive()
+            val state = s.whatsAppScreenState(contact)
+            LogBus.log("WhatsApp state=$state attempt=$attempt contact=$contact")
+            when (RecoveryLogic.decideWhatsApp(
+                state, attempt, s.hasPopupMessageAction()
+            )) {
+                RecoveryLogic.NextAction.DONE -> return true
+                RecoveryLogic.NextAction.GIVE_UP -> break
+                RecoveryLogic.NextAction.TAP_POPUP_MESSAGE -> {
+                    if (!announcedRecovery) {
+                        voice.speak("Profile popup vandhudhu machi, recover pandren")
+                        announcedRecovery = true
+                    }
+                    if (s.clickPopupMessageAction() &&
+                        waitWhatsAppChat(s, contact, 3000)
+                    ) return true
+                    // Message icon did not open the chat: next loop
+                    // sees the popup again and backs out instead.
+                    continue
+                }
+                RecoveryLogic.NextAction.BACK_AND_RETRY -> {
+                    if (!announcedRecovery) {
+                        voice.speak("Popup la maatikichu machi, back poi retry pandren")
+                        announcedRecovery = true
+                    }
+                    recoverByBack(s, "whatsapp $state attempt $attempt")
+                    continue
+                }
+                RecoveryLogic.NextAction.RETRY_TEXT_TAP -> Unit // below
+            }
 
-        // Open search (icon description varies by version/language).
-        val searchOpened = clickAnyOfWhenReady(
-            s, listOf("Search", "Search\u2026", "Ask Meta AI or Search"), 2000
-        )
+            // Search-results / chat-list: make sure the contact is in
+            // the search field (strict — never the message box), then
+            // tap the row text area and verify.
+            if (!ensureWhatsAppSearch(s, contact)) {
+                // No search field and no visible row: maybe a dialog
+                // is in the way. Back once and retry, else report.
+                if (attempt < RecoveryLogic.MAX_CHAT_ATTEMPTS - 1) {
+                    recoverByBack(s, "whatsapp no search field")
+                    continue
+                }
+                break
+            }
+            checkAlive()
+            val waitMs = if (attempt == 0) 6000L else 3000L
+            if (!s.waitForExactText(contact, waitMs) { alive() }) {
+                checkAlive()
+                LogBus.log("WhatsApp exact row '$contact' not visible, attempt $attempt")
+                continue
+            }
+            checkAlive()
+            if (!s.clickChatRowTextArea(contact, attempt)) {
+                LogBus.log("WhatsApp row text tap failed, attempt $attempt")
+                continue
+            }
+            checkAlive()
+            // Verify: chat open, or popup (handled next loop), or
+            // still on results (retry with a shifted tap point).
+            if (waitWhatsAppChat(s, contact, 3000)) return true
+            checkAlive()
+            val after = s.whatsAppScreenState(contact)
+            LogBus.log("WhatsApp after row tap state=$after attempt=$attempt")
+            if (after == RecoveryLogic.WhatsAppScreen.CHAT_OPEN) return true
+            // PROFILE_POPUP / SEARCH_RESULTS / UNKNOWN all loop back
+            // into decideWhatsApp above — never stuck on the popup.
+        }
+        // Last check before reporting: recovery may have landed us
+        // in the chat on the final attempt.
+        if (s.whatsAppScreenState(contact) ==
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN
+        ) return true
+        // Never leave the user staring at the popup we opened.
+        if (s.whatsAppScreenState(contact) ==
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP
+        ) {
+            recoverByBack(s, "whatsapp giving up, close popup")
+        }
+        voice.speak("$contact chat open panna mudiyala machi, peru correct-a sollu")
+        return false
+    }
+
+    /** Wait until the chat is verifiably open (message box + title). */
+    private fun waitWhatsAppChat(
+        s: AgentAccessibilityService,
+        contact: String,
+        timeoutMs: Long
+    ): Boolean {
+        val ok = s.waitUntil(timeoutMs, { alive() }) {
+            s.whatsAppScreenState(contact) ==
+                RecoveryLogic.WhatsAppScreen.CHAT_OPEN ||
+                s.whatsAppScreenState(contact) ==
+                RecoveryLogic.WhatsAppScreen.PROFILE_POPUP
+        }
         checkAlive()
-        if (searchOpened) {
+        return ok && s.whatsAppScreenState(contact) ==
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN
+    }
+
+    /**
+     * Contact name into the WhatsApp search field only. Opens search
+     * first if needed. False when there is no search field and the
+     * chat row is not already visible in the list.
+     */
+    private fun ensureWhatsAppSearch(
+        s: AgentAccessibilityService,
+        contact: String
+    ): Boolean {
+        if (!s.hasEditableStrict(whatsAppSearchHints)) {
+            clickAnyOfWhenReady(
+                s, listOf("Search", "Search\u2026", "Ask Meta AI or Search"), 2000
+            )
+            checkAlive()
             s.waitForEditableStrict(whatsAppSearchHints, 2000) { alive() }
             checkAlive()
         }
-        // Contact name into the search field only — strict, so it
-        // can never land in a chat message box instead.
-        if (!s.typeIntoFieldStrict(contact, whatsAppSearchHints)) {
-            // No search field: the chat row may already be visible
-            // in the list. Tap the exact title, nothing else.
-            if (s.clickExactText(contact)) return true
-            voice.speak("$contact kandupidikka mudiyala machi")
-            return false
-        }
-        // Wait for the exact chat-row title, then tap it. Search
-        // results also show message snippets containing the name;
-        // an exact tap never lands on a snippet or the wrong chat.
-        if (!s.waitForExactText(contact, 6000) { alive() } ||
-            !s.clickExactText(contact)
-        ) {
-            voice.speak("$contact list la illa machi, peru correct-a sollu")
-            return false
-        }
-        return true
+        if (s.typeIntoFieldStrict(contact, whatsAppSearchHints)) return true
+        // No search field: row already visible in the chat list is
+        // enough for the text-area tap that follows.
+        return s.isExactTextVisible(contact)
     }
 
     // ----------------------------------------------------------------- YouTube
@@ -899,32 +1001,16 @@ class AgentEngine(
         }
         checkAlive()
 
-        if (channel) {
-            // Open the channel: exact-title row only, never a video
-            // snippet that merely contains the channel name.
-            if (!s.waitForExactText(query, 7000) { alive() } ||
-                !s.clickExactText(query)
-            ) {
-                voice.speak("$query channel kandupidikka mudiyala machi")
-                return
-            }
-            checkAlive()
-            // Videos tab = uploads newest first, so the first video
-            // there is the recent one.
-            if (s.waitForExactText("Videos", 3000) { alive() }) {
-                s.clickExactText("Videos")
-                checkAlive()
-                settle(1500)
-            }
-        } else {
-            // Let results render before picking the first video.
-            s.waitForAnyText(listOf("Filters", "All", "Videos"), 4000) { alive() }
-            checkAlive()
-            settle(1000)
-        }
+        // Results render: channel card, "Latest from …" shelf, chips.
+        s.waitForAnyText(
+            listOf("Filters", "All", "Videos", "View channel", query),
+            5000
+        ) { alive() }
+        checkAlive()
+        settle(1200, quietMs = 150)
+        checkAlive()
 
-        val played = s.clickFirstVideo()
-        if (played != null) {
+        if (playYouTubeWithRecovery(s, query, channel)) {
             pushUndo("play YouTube video") {
                 AgentAccessibilityService.instance?.back() == true
             }
@@ -934,8 +1020,142 @@ class AgentEngine(
                 else "Video play panniten machi"
             )
         } else {
-            voice.speak("Video theriyala machi, screen paathu select pannu")
+            voice.speak("Video play panna mudiyala machi, screen paathu select pannu")
         }
+    }
+
+    /**
+     * Play a video from search results with self-recovery. Strategy
+     * order (RecoveryLogic.decideYouTube): tap the "Latest from …"
+     * video already on screen first; then channel row text area ->
+     * Videos tab -> first video; then "View channel" -> Videos ->
+     * first; then any first video. Playback is VERIFIED after every
+     * tap; still on results / wrong screen -> Back if needed and try
+     * the next strategy. Bounded attempts — never stuck on results.
+     */
+    private fun playYouTubeWithRecovery(
+        s: AgentAccessibilityService,
+        query: String,
+        channel: Boolean
+    ): Boolean {
+        for (attempt in 0..RecoveryLogic.MAX_YOUTUBE_ATTEMPTS) {
+            checkAlive()
+            val state = s.youTubeScreenState(query)
+            val action = RecoveryLogic.decideYouTube(
+                state, attempt, s.hasLatestSection(),
+                s.hasViewChannel(), channel
+            )
+            LogBus.log("YouTube state=$state attempt=$attempt action=$action")
+            when (action) {
+                RecoveryLogic.YouTubeAction.DONE -> return true
+                RecoveryLogic.YouTubeAction.GIVE_UP -> break
+                RecoveryLogic.YouTubeAction.BACK_AND_RETRY -> {
+                    recoverByBack(s, "youtube $state attempt $attempt")
+                    continue
+                }
+                RecoveryLogic.YouTubeAction.TAP_LATEST_VIDEO -> {
+                    // The recent video is already visible under
+                    // "Latest from <channel>" — tap it directly
+                    // instead of detouring through the channel page.
+                    if (s.clickLatestVideo(query) != null &&
+                        waitYouTubePlaying(s, query, 4000)
+                    ) return true
+                    checkAlive()
+                    recoverYouTubeToResults(s, query)
+                }
+                RecoveryLogic.YouTubeAction.TAP_CHANNEL_THEN_VIDEOS -> {
+                    // Channel row TEXT AREA (never its avatar).
+                    if (s.waitForExactText(query, 3000) { alive() } &&
+                        s.clickChatRowTextArea(query, attempt)
+                    ) {
+                        checkAlive()
+                        if (openChannelVideosAndPlay(s, query)) return true
+                    }
+                    checkAlive()
+                    recoverYouTubeToResults(s, query)
+                }
+                RecoveryLogic.YouTubeAction.TAP_VIEW_CHANNEL_THEN_VIDEOS -> {
+                    if (s.clickExactText("View channel")) {
+                        checkAlive()
+                        if (openChannelVideosAndPlay(s, query)) return true
+                    }
+                    checkAlive()
+                    recoverYouTubeToResults(s, query)
+                }
+                RecoveryLogic.YouTubeAction.TAP_FIRST_VIDEO -> {
+                    val tapped = if (state ==
+                        RecoveryLogic.YouTubeScreen.CHANNEL_PAGE
+                    ) {
+                        openChannelVideosAndPlay(s, query)
+                    } else {
+                        s.clickFirstVideo(query) != null &&
+                            waitYouTubePlaying(s, query, 4000)
+                    }
+                    if (tapped) return true
+                    checkAlive()
+                    recoverYouTubeToResults(s, query)
+                }
+            }
+        }
+        return s.youTubeScreenState(query) ==
+            RecoveryLogic.YouTubeScreen.PLAYING
+    }
+
+    /** On a channel page: Videos tab (newest first) -> first video. */
+    private fun openChannelVideosAndPlay(
+        s: AgentAccessibilityService,
+        query: String
+    ): Boolean {
+        // Channel page may take a moment; if we never left results,
+        // the Videos tab wait simply times out and recovery retries.
+        if (s.waitForExactText("Videos", 3500) { alive() }) {
+            s.clickExactText("Videos")
+            checkAlive()
+            settle(1500, quietMs = 150)
+            checkAlive()
+        }
+        if (s.youTubeScreenState(query) ==
+            RecoveryLogic.YouTubeScreen.PLAYING
+        ) return true
+        return s.clickFirstVideo(query) != null &&
+            waitYouTubePlaying(s, query, 4000)
+    }
+
+    /** Wait until playback is verifiable (player controls / watch UI). */
+    private fun waitYouTubePlaying(
+        s: AgentAccessibilityService,
+        query: String,
+        timeoutMs: Long
+    ): Boolean {
+        val ok = s.waitUntil(timeoutMs, { alive() }) {
+            s.youTubeScreenState(query) ==
+                RecoveryLogic.YouTubeScreen.PLAYING
+        }
+        checkAlive()
+        LogBus.log("YouTube playing verify -> $ok")
+        return ok
+    }
+
+    /**
+     * After a failed strategy, get back to search results: Back only
+     * when we actually navigated away (channel/unknown page). Already
+     * on results = stay and let the next strategy run — Back there
+     * would leave YouTube search entirely.
+     */
+    private fun recoverYouTubeToResults(
+        s: AgentAccessibilityService,
+        query: String
+    ) {
+        when (s.youTubeScreenState(query)) {
+            RecoveryLogic.YouTubeScreen.PLAYING,
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS -> Unit
+            RecoveryLogic.YouTubeScreen.CHANNEL_PAGE,
+            RecoveryLogic.YouTubeScreen.UNKNOWN ->
+                recoverByBack(s, "youtube return to results")
+        }
+        checkAlive()
+        settle(1000, quietMs = 120)
+        checkAlive()
     }
 
     // ------------------------------------------------------------------ Zomato
