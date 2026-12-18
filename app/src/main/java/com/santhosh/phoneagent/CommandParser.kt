@@ -14,6 +14,13 @@ sealed class AgentCommand {
     object Home : AgentCommand()
     object ReadScreen : AgentCommand()
     object Stop : AgentCommand()
+    object Undo : AgentCommand()
+    /** Teach a routine: [stepsRaw] is kept verbatim, split at run time. */
+    data class RoutineSave(val name: String, val stepsRaw: String) : AgentCommand()
+    data class RoutineRun(val name: String) : AgentCommand()
+    object PrivacyDashboard : AgentCommand()
+    object HealthCheck : AgentCommand()
+    data class ScrollUntil(val text: String) : AgentCommand()
     data class CallContact(val name:String):AgentCommand()
     data class Reminder(val text:String,val minutesFromNow:Long):AgentCommand()
     data class Timer(val minutes:Long):AgentCommand()
@@ -44,6 +51,14 @@ sealed class AgentCommand {
  *  "ChatGPT la how to cook idly nu kelu"
  *  "YouTube open pannu" / "open youtube"
  *  "scroll pannu", "back po", "home po", "screen la enna irukku"
+ *  "machi stop" / "vendam" / "cancel pannu"  (stop, anywhere)
+ *  "undo pannu", "privacy dashboard kaatu", "health check pannu"
+ *  "scroll until Settings" / "Settings varum varai scroll pannu"
+ *  Teach: "routine save morning: youtube open pannu apram scroll pannu"
+ *         "machi routine kathuko morning steps youtube open pannu"
+ *         "morning routine save pannu: youtube open pannu"
+ *  Run:   "routine morning run pannu" / "run routine morning"
+ *         "morning routine pannu"
  */
 object CommandParser {
 
@@ -57,21 +72,73 @@ object CommandParser {
         "pannu", "pannunga", "seiyu", "sei", "kodu", "sollu", "da", "di"
     )
 
+    /**
+     * Stop phrases anywhere in the utterance: "machi stop", "vendam",
+     * "cancel pannu", "youtube open pannu vendam"…
+     * Protected contexts where the word is content, not a command —
+     * a WhatsApp message body, typed/searched/shared text, a routine
+     * being taught — do not stop, unless the strong "machi stop /
+     * stop machi" phrase is present.
+     */
+    fun isStopPhrase(rawInput: String): Boolean {
+        val s = norm(rawInput)
+        if (s.isEmpty()) return false
+        if (s.contains("machi stop") || s.contains("stop machi") ||
+            s.contains("machi vendam") || s.contains("vendam machi") ||
+            s.contains("machi vendaam") || s.contains("vendaam machi")
+        ) return true
+        val protectedContext =
+            (s.contains("whatsapp") && s.contains(" ku ")) ||
+                s.startsWith("type ") || s.startsWith("ezhudhu ") ||
+                s.startsWith("search ") || s.contains("search pannu") ||
+                s.contains("google la") || s.startsWith("share ") ||
+                s.contains("chatgpt") || s.startsWith("remember") ||
+                s.contains("routine save") || s.contains("routine kathuko") ||
+                s.contains("teach routine")
+        if (protectedContext) return false
+        val tokens = s.split(" ")
+        return tokens.any {
+            it in listOf("stop", "vendam", "vendaam", "cancel", "niruthu", "niruthidu")
+        } || s in listOf("leave", "வேண்டாம்", "நிறுத்து")
+    }
+
     fun parse(rawInput: String): AgentCommand {
         val raw = rawInput.trim()
         val s = norm(raw)
         if (s.isEmpty()) return AgentCommand.Unknown(raw)
 
-        if (s in listOf("stop", "niruthu", "niruthidu", "cancel", "vendaam", "vendam", "leave")) {
-            return AgentCommand.Stop
-        }
+        if (isStopPhrase(raw)) return AgentCommand.Stop
+
+        // ---- Undo / privacy / health (before generic app-open) ----
+        if (!s.startsWith("type ") && Regex(
+                "^(machi )?(undo|undo pannu|undo sei|last (action|step) undo|reverse pannu|thirumba edu)$"
+            ).matches(s)
+        ) return AgentCommand.Undo
+        if (s.contains("privacy dashboard") || s.contains("privacy report") ||
+            s.contains("privacy kaatu") || s.contains("enna data save") ||
+            s.contains("data enna save") || s.contains("enna ellam save pannirukka")
+        ) return AgentCommand.PrivacyDashboard
+        if (s.contains("health check") || s.contains("system check") ||
+            s.contains("self test") || s.contains("diagnostics") ||
+            s.contains("ellam ok va") || s.contains("ellam sariya") ||
+            s == "status check" || s.contains("machi health")
+        ) return AgentCommand.HealthCheck
+
+        // ---- Routines: teach before multi-split, steps stay verbatim ----
+        parseRoutineSave(raw, s)?.let { return it }
+        parseRoutineRun(s)?.let { return it }
+
+        // ---- Scroll until a text appears (before generic scroll) ----
+        parseScrollUntil(raw, s)?.let { return it }
+
         // Multi-step: "youtube open pannu apram scroll pannu"
-        for (sep in listOf(" apram "," then "," aduthu ")) {
+        for (sep in listOf(" apram ", " then ", " aduthu ")) {
             if (s.contains(sep)) {
-                val parts = raw.split(Regex("(?i) apram | then | aduthu ")).map{parse(it.trim())}
-                    .filter{it !is AgentCommand.Unknown}
-                if (parts.size>=2) return AgentCommand.Multi(parts)
+                val parts = raw.split(Regex("(?i) apram | then | aduthu ")).map { parse(it.trim()) }
+                    .filter { it !is AgentCommand.Unknown }
+                if (parts.size >= 2) return AgentCommand.Multi(parts)
             }
+        }
         if (s.contains("back") || s.contains("pinnaadi") || s.contains("pinnadi")) return AgentCommand.Back
         if (s == "home" || s.contains("home po") || s.contains("home screen")) return AgentCommand.Home
         if (s.contains("scroll down") || s.contains("keela scroll") || s == "scroll" ||
@@ -111,9 +178,7 @@ object CommandParser {
             return AgentCommand.ChatGptAsk(q)
         }
 
-
         // ---- Phase 4-9 advanced intents ----
-        }
         if (listOf("laptop la","computer la","pc la","laptop","computer").any{s.startsWith(it)} || s.contains("laptop la")||s.contains("computer la")) {
             val cmd=raw.replace(Regex("(?i)\\b(laptop|computer|pc)\\b\\s*(la|le)?")," ").replace(Regex("\\s+")," ").trim()
             if(cmd.isNotBlank()) return AgentCommand.LaptopCommand(cmd)
@@ -205,6 +270,92 @@ object CommandParser {
         var out = " $s "
         for (f in filler) out = out.replace(" $f ", " ")
         return out.replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * Teach-a-routine phrasings (name may be several words; the steps
+     * after ':' / 'steps' / 'save pannu' are kept verbatim):
+     *  routine save morning: youtube open pannu apram scroll pannu
+     *  teach routine morning steps youtube open pannu
+     *  machi routine kathuko morning: youtube open pannu
+     *  routine morning save pannu youtube open pannu
+     *  morning routine save pannu: youtube open pannu
+     *  save routine morning: youtube open pannu
+     */
+    private fun parseRoutineSave(raw: String, s: String): AgentCommand? {
+        if (!s.contains("routine")) return null
+        val patterns = listOf(
+            Regex("(?i)^(?:machi\\s+)?(?:teach\\s+|save\\s+|create\\s+)?routine\\s+(?:save|create|teach|kathuko|kathukko)\\s+(.+?)\\s*(?::|\\bsteps?\\b)\\s*(.+)$"),
+            Regex("(?i)^(?:machi\\s+)?routine\\s+(.+?)\\s+(?:save|create)\\s+pannu\\s*:?\\s*(.+)$"),
+            Regex("(?i)^(?:machi\\s+)?(.+?)\\s+routine\\s+(?:save|create)\\s+pannu\\s*:?\\s*(.+)$"),
+            Regex("(?i)^(?:machi\\s+)?(?:save|create|teach)\\s+routine\\s+(.+?)\\s*(?::|\\bsteps?\\b)\\s*(.+)$")
+        )
+        for (pattern in patterns) {
+            val match = pattern.find(raw.trim()) ?: continue
+            val name = clean(norm(match.groupValues[1]))
+            val steps = match.groupValues[2].trim()
+            if (name.isNotEmpty() && steps.isNotEmpty()) {
+                return AgentCommand.RoutineSave(name, steps)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Run-a-routine phrasings:
+     *  routine morning run pannu / routine morning start pannu
+     *  run routine morning / start routine morning
+     *  morning routine pannu / morning routine run pannu
+     *  routine morning   (bare)
+     */
+    private fun parseRoutineRun(s: String): AgentCommand? {
+        if (!s.contains("routine")) return null
+        // An incomplete teach phrase must not turn into a run.
+        if (listOf("save", "teach", "kathuko", "kathukko").any { s.contains(it) }) return null
+        val patterns = listOf(
+            Regex("^(?:machi )?(?:run|start|execute) routine (.+)$"),
+            Regex("^(?:machi )?routine (.+?) (?:run|start|execute|sei)(?: pannu| pannunga)?$"),
+            Regex("^(?:machi )?(.+?) routine (?:run|start|execute)(?: pannu| pannunga)?$"),
+            Regex("^(?:machi )?(.+?) routine pannu$"),
+            Regex("^(?:machi )?routine (.+)$")
+        )
+        for (pattern in patterns) {
+            val match = pattern.find(s) ?: continue
+            val name = clean(match.groupValues[1])
+                .replace(Regex("\\b(save|create|teach|kathuko)\\b"), " ")
+                .replace(Regex("\\s+"), " ").trim()
+            if (name.isNotEmpty()) return AgentCommand.RoutineRun(name)
+        }
+        return null
+    }
+
+    /**
+     * Scroll-until phrasings:
+     *  scroll until Settings / scroll to Settings
+     *  Settings varum varai scroll pannu
+     *  Settings theriyum varai keela scroll pannu
+     *  scroll pannu Settings varum varai
+     */
+    private fun parseScrollUntil(raw: String, s: String): AgentCommand? {
+        if (!s.contains("scroll")) return null
+        Regex("(?i)^(?:machi\\s+)?scroll\\s+(?:until|to)\\s+(.+?)(?:\\s+pannu)?$").find(raw.trim())
+            ?.let {
+                val text = clean(norm(it.groupValues[1]))
+                if (text.isNotEmpty() && text !in listOf("top", "bottom", "down", "up")) {
+                    return AgentCommand.ScrollUntil(text)
+                }
+            }
+        Regex("^(.+?) (?:varum|theriyum|kidaikkum) varai (?:keela |keezha )?scroll(?: pannu)?$").find(s)
+            ?.let {
+                val text = clean(it.groupValues[1])
+                if (text.isNotEmpty()) return AgentCommand.ScrollUntil(text)
+            }
+        Regex("^(?:keela |keezha )?scroll pannu (.+?) (?:varum|theriyum|kidaikkum) varai$").find(s)
+            ?.let {
+                val text = clean(it.groupValues[1])
+                if (text.isNotEmpty()) return AgentCommand.ScrollUntil(text)
+            }
+        return null
     }
 
     /**

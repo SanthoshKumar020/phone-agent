@@ -20,6 +20,10 @@ class VoiceManager(private val ctx: Context) {
     private var ttsReady = false
     var listening = false
         private set
+    /** Speculative partial transcript hook (pre-resolve app/contact). */
+    var onPartial: ((String) -> Unit)? = null
+    @Volatile var speaking = false
+        private set
 
     init {
         tts = TextToSpeech(ctx.applicationContext) { status ->
@@ -40,6 +44,7 @@ class VoiceManager(private val ctx: Context) {
         LogBus.log("Speak: $text")
         main.post {
             if (ttsReady) {
+                speaking = true
                 tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "agent-${System.currentTimeMillis()}")
             }
         }
@@ -89,7 +94,10 @@ class VoiceManager(private val ctx: Context) {
                     LogBus.log("Heard: $best  (alts: ${list?.drop(1)?.joinToString(" | ")})")
                     if (best.isEmpty()) onError("Puriyala machi, marupadiyum sollu") else onResult(best)
                 }
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (!p.isNullOrBlank()) onPartial?.invoke(p)
+                }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -99,6 +107,8 @@ class VoiceManager(private val ctx: Context) {
                 putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 600)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 400)
             }
             try {
                 sr.startListening(intent)
@@ -115,6 +125,9 @@ class VoiceManager(private val ctx: Context) {
         recognizer = null
         listening = false
     }
+
+    /** Barge-in: stop TTS immediately so user can interrupt. */
+    fun stopSpeaking() { try { tts?.stop() } catch (_: Exception) {}; speaking = false }
 
     fun shutdown() {
         stopListening()

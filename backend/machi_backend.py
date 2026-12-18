@@ -11,9 +11,19 @@ point when phone and PC are not on the same LAN:
 Auth model:
   * Admin/controller token: set MACHI_BACKEND_ADMIN_TOKEN, or one is
     generated and printed once at startup. Only its SHA-256 hash is kept.
-  * Pairing codes: admin mints one (POST /pairing-codes); a device
-    registers with it (POST /devices) and gets its own bearer token.
+  * Pairing codes: admin mints one (POST /pairing-codes, optionally
+    with the scopes it may grant); a device registers with it
+    (POST /devices) and gets its own bearer token. Codes expire after
+    300 s, are single-use, and expired codes are purged on mint.
     Pairing codes and device tokens are stored ONLY as SHA-256 hashes.
+  * Devices carry scopes (status / screen / control / clipboard /
+    files / admin); a registering device may narrow the code's scopes
+    but never widen them. Tasks are only queued for devices holding
+    the control scope (screen-read tasks need screen or control).
+  * Revoke: admin revokes any device, a device revokes itself.
+    Revoking kills its token immediately and fails its queued tasks.
+  * Pairing, registration, revoke, scope changes and task lifecycle
+    land in an audit_log table (admin-readable; no secrets logged).
   * A device token can see/complete only its own tasks.
   * No unauthenticated access except a bare GET /health.
 
@@ -43,8 +53,28 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_PORT = 8766
-PAIRING_TTL_SECONDS = 600
+PAIRING_TTL_SECONDS = 300          # 5 minutes, same as the Windows agent
 MAX_BODY_BYTES = 64 * 1024
+
+# Same scope vocabulary as the Windows agent.
+ALL_SCOPES = {"status", "screen", "control", "clipboard", "files", "admin"}
+DEFAULT_SCOPES = ["status", "screen", "control", "clipboard", "files"]
+SCREEN_TASK_RE = re.compile(
+    r"screen\s+la\s+enna|what(?:'s| is) on (?:the )?screen", re.IGNORECASE)
+
+
+def validate_scopes(scopes) -> list[str] | None:
+    """Normalise a scope list; None if it names unknown scopes."""
+    if scopes is None:
+        return list(DEFAULT_SCOPES)
+    if isinstance(scopes, str):
+        scopes = [s.strip() for s in scopes.split(",") if s.strip()]
+    if not isinstance(scopes, (list, tuple, set)):
+        return None
+    wanted = [str(s).strip().lower() for s in scopes if str(s).strip()]
+    if any(s not in ALL_SCOPES for s in wanted):
+        return None
+    return sorted(set(wanted))
 
 SENSITIVE_RE = re.compile(
     r"\b(otp|one[- ]?time (?:password|code)|password|passwd|pin|cvv|"
@@ -92,12 +122,15 @@ class Backend:
                     platform TEXT NOT NULL DEFAULT '',
                     token_hash TEXT NOT NULL,
                     created_at REAL NOT NULL,
-                    last_seen REAL
+                    last_seen REAL,
+                    scopes TEXT NOT NULL DEFAULT '[]',
+                    revoked_at REAL
                 );
                 CREATE TABLE IF NOT EXISTS pairing_codes (
                     code_hash TEXT PRIMARY KEY,
                     expires_at REAL NOT NULL,
-                    used_at REAL
+                    used_at REAL,
+                    scopes TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
@@ -109,7 +142,47 @@ class Backend:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    actor TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '{}'
+                );
             """)
+            # Migrate databases created before scopes/revoke/audit.
+            for table, column, ddl in (
+                    ("devices", "scopes",
+                     "ALTER TABLE devices ADD COLUMN scopes "
+                     "TEXT NOT NULL DEFAULT '[]'"),
+                    ("devices", "revoked_at",
+                     "ALTER TABLE devices ADD COLUMN revoked_at REAL"),
+                    ("pairing_codes", "scopes",
+                     "ALTER TABLE pairing_codes ADD COLUMN scopes "
+                     "TEXT NOT NULL DEFAULT '[]'")):
+                cols = {r[1] for r in self._conn.execute(
+                    f"PRAGMA table_info({table})")}
+                if column not in cols:
+                    self._conn.execute(ddl)
+
+    # -- audit -------------------------------------------------------------
+    def _audit(self, actor: str, event: str, **detail) -> None:
+        """Append one audit row. Caller must hold the lock; detail must
+        never contain tokens or pairing codes."""
+        self._conn.execute(
+            "INSERT INTO audit_log (ts, actor, event, detail) "
+            "VALUES (?, ?, ?, ?)",
+            (time.time(), actor, event, json.dumps(detail)))
+
+    def audit_entries(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit or 100), 500)),)).fetchall()
+        return [{"id": r["id"], "ts": r["ts"], "actor": r["actor"],
+                 "event": r["event"],
+                 "detail": json.loads(r["detail"] or "{}")}
+                for r in reversed(rows)]
 
     # -- auth --------------------------------------------------------------
     def is_admin(self, token: str | None) -> bool:
@@ -122,34 +195,65 @@ class Backend:
         candidate = sha256_hex(token)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM devices").fetchall()
+                "SELECT * FROM devices WHERE revoked_at IS NULL").fetchall()
         for row in rows:
             if hmac.compare_digest(candidate, row["token_hash"]):
                 return self._public_device(row)
         return None
 
     @staticmethod
-    def _public_device(row: sqlite3.Row) -> dict:
+    def _device_scopes(row: sqlite3.Row) -> list[str]:
+        try:
+            scopes = json.loads(row["scopes"] or "[]")
+        except Exception:
+            scopes = []
+        # Devices registered before scopes existed get the defaults.
+        return scopes or list(DEFAULT_SCOPES)
+
+    @classmethod
+    def _public_device(cls, row: sqlite3.Row) -> dict:
         return {"id": row["id"], "name": row["name"],
                 "platform": row["platform"],
+                "scopes": cls._device_scopes(row),
+                "revoked": row["revoked_at"] is not None,
                 "created_at": row["created_at"],
                 "last_seen": row["last_seen"]}
 
     # -- pairing / devices -------------------------------------------------
-    def create_pairing_code(self) -> dict:
+    def create_pairing_code(self, scopes=None) -> dict:
+        granted = validate_scopes(scopes)
+        if granted is None:
+            return {"ok": False,
+                    "error": "unknown scope; valid scopes: " +
+                             ", ".join(sorted(ALL_SCOPES))}
         code = f"{secrets.randbelow(1_000_000):06d}"
         expires = time.time() + PAIRING_TTL_SECONDS
         with self._lock, self._conn:
+            # Purge dead codes so expiry is enforced, not just checked.
             self._conn.execute(
-                "INSERT OR REPLACE INTO pairing_codes VALUES (?, ?, NULL)",
-                (sha256_hex(code), expires))
+                "DELETE FROM pairing_codes WHERE expires_at < ?",
+                (time.time(),))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO pairing_codes "
+                "(code_hash, expires_at, used_at, scopes) "
+                "VALUES (?, ?, NULL, ?)",
+                (sha256_hex(code), expires, json.dumps(granted)))
+            self._audit("admin", "pairing_code_minted", scopes=granted,
+                        ttl_seconds=PAIRING_TTL_SECONDS)
         return {"ok": True, "pairing_code": code, "expires_at": expires,
-                "note": "single-use, 10 minutes; only its hash is stored"}
+                "ttl_seconds": PAIRING_TTL_SECONDS, "scopes": granted,
+                "note": f"single-use, {PAIRING_TTL_SECONDS}s; "
+                        "only its hash is stored"}
 
     def register_device(self, name: str, platform_name: str,
-                        pairing_code: str) -> dict:
+                        pairing_code: str, scopes=None) -> dict:
         if not name.strip():
             return {"ok": False, "error": "device name required"}
+        requested = validate_scopes(scopes) if scopes is not None else None
+        if scopes is not None and requested is None:
+            return {"ok": False,
+                    "error": "unknown scope; valid scopes: " +
+                             ", ".join(sorted(ALL_SCOPES))}
         code_hash = sha256_hex(str(pairing_code).strip())
         with self._lock, self._conn:
             row = self._conn.execute(
@@ -157,8 +261,19 @@ class Backend:
                 (code_hash,)).fetchone()
             if row is None or row["used_at"] is not None \
                     or time.time() > row["expires_at"]:
+                self._audit("anonymous", "register_failed",
+                            reason="invalid_used_or_expired_code")
                 return {"ok": False,
-                        "error": "invalid, used, or expired pairing code"}
+                        "error": "invalid, used, or expired pairing code "
+                                 f"({PAIRING_TTL_SECONDS}s limit)"}
+            try:
+                granted = json.loads(row["scopes"] or "[]") \
+                    or list(DEFAULT_SCOPES)
+            except Exception:
+                granted = list(DEFAULT_SCOPES)
+            # A device may narrow the code's scopes, never widen them.
+            effective = sorted(set(requested) & set(granted)) \
+                if requested is not None else sorted(granted)
             self._conn.execute(
                 "UPDATE pairing_codes SET used_at = ? WHERE code_hash = ?",
                 (time.time(), code_hash))
@@ -166,11 +281,65 @@ class Backend:
             token = secrets.token_urlsafe(32)
             now = time.time()
             self._conn.execute(
-                "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO devices (id, name, platform, token_hash, "
+                "created_at, last_seen, scopes, revoked_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (device_id, name.strip(), platform_name or "",
-                 sha256_hex(token), now, now))
+                 sha256_hex(token), now, now, json.dumps(effective)))
+            self._audit(device_id, "device_registered",
+                        name=name.strip(), platform=platform_name or "",
+                        scopes=effective)
         return {"ok": True, "device_id": device_id, "token": token,
+                "scopes": effective,
                 "note": "store this token on the device; shown once"}
+
+    def revoke_device(self, device_id: str, actor: str = "admin") -> dict:
+        """Kill a device's token now and fail its queued/running tasks."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM devices WHERE id = ?",
+                (device_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "error": "unknown device_id"}
+            if row["revoked_at"] is not None:
+                return {"ok": True, "revoked": device_id,
+                        "note": "already revoked"}
+            now = time.time()
+            self._conn.execute(
+                "UPDATE devices SET revoked_at = ?, token_hash = '' "
+                "WHERE id = ?", (now, device_id))
+            cur = self._conn.execute(
+                "UPDATE tasks SET status = 'failed', result = ?, "
+                "updated_at = ? WHERE device_id = ? "
+                "AND status IN ('queued', 'running')",
+                (json.dumps({"ok": False,
+                             "error": "device revoked"}), now, device_id))
+            self._audit(actor, "device_revoked", device_id=device_id,
+                        tasks_failed=cur.rowcount)
+        return {"ok": True, "revoked": device_id}
+
+    def set_device_scopes(self, device_id: str, scopes,
+                          actor: str = "admin") -> dict:
+        wanted = validate_scopes(scopes)
+        if wanted is None:
+            return {"ok": False,
+                    "error": "unknown scope; valid scopes: " +
+                             ", ".join(sorted(ALL_SCOPES))}
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM devices WHERE id = ?",
+                (device_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "error": "unknown device_id"}
+            self._conn.execute(
+                "UPDATE devices SET scopes = ? WHERE id = ?",
+                (json.dumps(wanted), device_id))
+            self._audit(actor, "scopes_changed", device_id=device_id,
+                        scopes=wanted)
+            row = self._conn.execute(
+                "SELECT * FROM devices WHERE id = ?",
+                (device_id,)).fetchone()
+        return {"ok": True, "device": self._public_device(row)}
 
     def list_devices(self) -> list[dict]:
         with self._lock:
@@ -203,15 +372,26 @@ class Backend:
                              "with \"confirm\": true"}
         with self._lock, self._conn:
             device = self._conn.execute(
-                "SELECT id FROM devices WHERE id = ?",
+                "SELECT * FROM devices WHERE id = ?",
                 (device_id,)).fetchone()
             if device is None:
                 return {"ok": False, "error": "unknown device_id"}
+            if device["revoked_at"] is not None:
+                return {"ok": False, "error": "device is revoked"}
+            scopes = set(self._device_scopes(device))
+            needed = {"screen", "control"} if SCREEN_TASK_RE.search(text) \
+                else {"control"}
+            if not (needed & scopes):
+                return {"ok": False, "scope_denied": True,
+                        "error": "device scope illa — task needs one of: "
+                                 + ", ".join(sorted(needed))}
             task_id = secrets.token_hex(8)
             now = time.time()
             self._conn.execute(
                 "INSERT INTO tasks VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?)",
                 (task_id, device_id, text, 1 if confirm else 0, now, now))
+            self._audit("admin", "task_created", task_id=task_id,
+                        device_id=device_id, text=text[:120])
         return {"ok": True, "task": self.get_task(task_id)}
 
     @staticmethod
@@ -256,6 +436,8 @@ class Backend:
                  time.time(), task_id))
             if cur.rowcount == 0:
                 return {"ok": False, "error": "unknown task id"}
+            self._audit("device", "task_updated", task_id=task_id,
+                        status=status)
         return {"ok": True, "task": self.get_task(task_id)}
 
 
@@ -301,6 +483,20 @@ def make_handler(backend: Backend):
             self._send(401, {"ok": False, "error": "admin token required"})
             return False
 
+        def _revoke(self, target: str):
+            """Admin revokes any device; a device revokes only itself."""
+            if backend.is_admin(self._token()):
+                result = backend.revoke_device(target, actor="admin")
+                return self._send(200 if result["ok"] else 404, result)
+            device = backend.device_for_token(self._token())
+            if device and target in ("me", device["id"]):
+                result = backend.revoke_device(device["id"],
+                                               actor=device["id"])
+                return self._send(200 if result["ok"] else 404, result)
+            return self._send(403, {"ok": False,
+                                    "error": "admin token, or the device "
+                                             "itself, required to revoke"})
+
         # -- routes --------------------------------------------------------
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -313,6 +509,12 @@ def make_handler(backend: Backend):
                     return
                 return self._send(200, {"ok": True,
                                         "devices": backend.list_devices()})
+            if parsed.path == "/audit":
+                if not self._admin_or_401():
+                    return
+                limit = int((qs.get("limit") or ["100"])[0] or 100)
+                return self._send(200, {"ok": True,
+                                        "audit": backend.audit_entries(limit)})
             if parsed.path == "/devices/me":
                 device = backend.device_for_token(self._token())
                 if not device:
@@ -355,13 +557,25 @@ def make_handler(backend: Backend):
             if parsed.path == "/pairing-codes":
                 if not self._admin_or_401():
                     return
-                return self._send(201, backend.create_pairing_code())
+                result = backend.create_pairing_code(data.get("scopes"))
+                return self._send(201 if result["ok"] else 400, result)
             if parsed.path == "/devices":
                 result = backend.register_device(
                     str(data.get("name", "")),
                     str(data.get("platform", "")),
-                    str(data.get("pairing_code", "")))
+                    str(data.get("pairing_code", "")),
+                    scopes=data.get("scopes"))
                 return self._send(201 if result["ok"] else 401, result)
+            m = re.match(r"^/devices/([A-Za-z0-9]+)/revoke$", parsed.path)
+            if m:
+                return self._revoke(m.group(1))
+            m = re.match(r"^/devices/([A-Za-z0-9]+)/scopes$", parsed.path)
+            if m:
+                if not self._admin_or_401():
+                    return
+                result = backend.set_device_scopes(m.group(1),
+                                                   data.get("scopes"))
+                return self._send(200 if result["ok"] else 400, result)
             if parsed.path == "/tasks":
                 if not self._admin_or_401():
                     return
@@ -373,8 +587,23 @@ def make_handler(backend: Backend):
                 return self._send(code, result)
             return self._send(404, {"ok": False, "error": "not found"})
 
+        def do_DELETE(self):
+            parsed = urlparse(self.path)
+            m = re.match(r"^/devices/([A-Za-z0-9]+)$", parsed.path)
+            if not m:
+                return self._send(404, {"ok": False, "error": "not found"})
+            return self._revoke(m.group(1))
+
         def do_PATCH(self):
             parsed = urlparse(self.path)
+            m = re.match(r"^/devices/([A-Za-z0-9]+)/scopes$", parsed.path)
+            if m:
+                if not self._admin_or_401():
+                    return
+                data = self._body()
+                result = backend.set_device_scopes(m.group(1),
+                                                   data.get("scopes"))
+                return self._send(200 if result["ok"] else 400, result)
             m = re.match(r"^/tasks/([A-Za-z0-9]+)$", parsed.path)
             if not m:
                 return self._send(404, {"ok": False, "error": "not found"})

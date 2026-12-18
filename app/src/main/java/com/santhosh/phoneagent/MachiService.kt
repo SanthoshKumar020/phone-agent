@@ -3,24 +3,22 @@ import android.app.*
 import android.content.*
 import android.content.pm.ServiceInfo
 import android.os.*
-enum class MachiState{OFFLINE,INITIALIZING,STANDBY,WAKE_WORD_DETECTED,LISTENING,THINKING,EXECUTING,WAITING_FOR_CONFIRMATION,SPEAKING,ERROR}
-object MachiStatus{ @Volatile var state=MachiState.OFFLINE; @Volatile var lastCommand="" }
 class MachiService:Service(){
  private lateinit var voice:VoiceManager; private lateinit var engine:AgentEngine; private lateinit var wake:WakeWordManager
  override fun onBind(i:Intent?)=null
- override fun onCreate(){super.onCreate();instance=this;MachiStatus.state=MachiState.INITIALIZING
+ override fun onCreate(){super.onCreate();instance=this;MachiStatus.transition(MachiState.INITIALIZING)
   voice=VoiceManager(this)
   engine=AgentEngine(this,voice){q,cb-> // voice confirm fallback
-    MachiStatus.state=MachiState.WAITING_FOR_CONFIRMATION
+    MachiStatus.transition(MachiState.WAITING_FOR_CONFIRMATION)
     voice.speakAndThen("$q Aama na aama sollu, vendaam na illa sollu",2200){
       voice.listen({a->cb(a.contains("aama",true)||a.contains("yes",true)||a.contains("ஆமா"))},{cb(false)})}}
   wake=WakeWordManager(this,voice){cmd->
-    MachiStatus.state=MachiState.WAKE_WORD_DETECTED
-    if(cmd.isNotBlank()){MachiStatus.lastCommand=cmd;MachiStatus.state=MachiState.EXECUTING;engine.handleUtterance(cmd);restartDelayed()}
-    else voice.speakAndThen("Sollu machi",1000){MachiStatus.state=MachiState.LISTENING
+    MachiStatus.transition(MachiState.WAKE_WORD_DETECTED)
+    if(cmd.isNotBlank()){MachiStatus.lastCommand=cmd;MachiStatus.transition(MachiState.EXECUTING);engine.handleUtterance(cmd);restartDelayed()}
+    else voice.speakAndThen("Sollu machi",1000){MachiStatus.transition(MachiState.LISTENING)
       voice.listen({MachiStatus.lastCommand=it;engine.handleUtterance(it);restartDelayed()},{voice.speak(it);restartDelayed()})}}
-  startForegroundNotif(); wake.start(); MachiStatus.state=MachiState.STANDBY; LogBus.log("MACHI standby: Hey Machi sollu")}
- private fun restartDelayed(){Handler(Looper.getMainLooper()).postDelayed({if(instance!=null){MachiStatus.state=MachiState.STANDBY;wake.start()}},6000)}
+  startForegroundNotif(); wake.start(); MachiStatus.transition(MachiState.STANDBY); LogBus.log("MACHI standby: Hey Machi sollu")}
+ private fun restartDelayed(){Handler(Looper.getMainLooper()).postDelayed({if(instance!=null){MachiStatus.transition(MachiState.STANDBY);wake.start()}},6000)}
  private fun startForegroundNotif(){
   val nm=getSystemService(NotificationManager::class.java)
   nm.createNotificationChannel(NotificationChannel("machi","MACHI AI",NotificationManager.IMPORTANCE_LOW))

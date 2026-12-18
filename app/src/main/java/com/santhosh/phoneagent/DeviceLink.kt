@@ -71,3 +71,15 @@ object DeviceLink{
        code="200 OK"}
      val out=s.getOutputStream();out.write(("HTTP/1.1 $code\r\nContent-Type: application/json\r\nContent-Length: ${resp.length}\r\n\r\n$resp").toByteArray());out.flush()
    }catch(_:Exception){}finally{try{s.close()}catch(_:Exception){}}}}
+/** QR pairing payload: machi://pair?ip=192.168.1.10&code=123456&exp=unix (scan or paste). */
+fun DeviceLink.parseQrPayload(payload:String):Triple<String,String,Long>?{
+ val s=payload.trim(); if(!s.startsWith("machi://pair"))return null
+ val q=s.substringAfter("?",""); val m=q.split("&").mapNotNull{val kv=it.split("=",limit=2)
+   if(kv.size==2)kv[0] to java.net.URLDecoder.decode(kv[1],"UTF-8") else null}.toMap()
+ val ip=m["ip"]?:""; val code=m["code"]?:""; val exp=m["exp"]?.toLongOrNull()?:0L
+ if(ip.isBlank()||code.isBlank())return null; return Triple(ip,code,exp)}
+fun DeviceLink.pairFromQr(c:Context,payload:String):String{
+ val p=parseQrPayload(payload)?:return "QR payload puriyala machi, laptop screen la irukkura machi://pair code paste pannu"
+ if(p.third>0&&System.currentTimeMillis()/1000>p.third)return "Pairing code expire aachu machi, laptop la pudhu code edu"
+ PrivacyLog.record(c,"laptop pairing","LAN ${p.first}")
+ return pair(c,p.first,p.second)}

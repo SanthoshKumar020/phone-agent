@@ -22,14 +22,16 @@ can be sniffed.
 ## Flow
 
 ```http
-# 1. Admin mints a pairing code
+# 1. Admin mints a pairing code (optionally capping the scopes it grants)
 POST /pairing-codes            Authorization: Bearer <admin token>
-→ {"pairing_code": "123456", ...}          (10 min, single-use)
+                               {"scopes": ["status", "screen", "control"]}
+→ {"pairing_code": "123456", "ttl_seconds": 300, ...}  (300 s, single-use)
 
-# 2. PC agent registers with that code
+# 2. PC agent registers with that code (may narrow scopes, never widen)
 POST /devices                  {"name": "my pc", "platform": "windows",
-                                "pairing_code": "123456"}
-→ {"device_id": "...", "token": "..."}     (token shown once)
+                                "pairing_code": "123456",
+                                "scopes": ["control"]}
+→ {"device_id": "...", "token": "...", "scopes": [...]}  (token shown once)
 
 # 3. Controller queues a task for that PC
 POST /tasks                    Authorization: Bearer <admin token>
@@ -45,10 +47,14 @@ PATCH /tasks/<id>              {"status": "done", "result": {"ok": true}}
 | Method | Path | Auth |
 |---|---|---|
 | GET | `/health` | – (bare liveness) |
-| POST | `/pairing-codes` | admin |
+| POST | `/pairing-codes` | admin (optional `scopes` cap) |
 | POST | `/devices` | pairing code in body |
 | GET | `/devices` | admin |
 | GET | `/devices/me` | device |
+| POST | `/devices/<id>/revoke` | admin, or the device itself (`me`) |
+| DELETE | `/devices/<id>` | admin, or the device itself (`me`) |
+| POST/PATCH | `/devices/<id>/scopes` | admin |
+| GET | `/audit?limit=100` | admin |
 | POST | `/tasks` | admin |
 | GET | `/tasks` (`?device_id=`, `?status=`) | admin = all, device = own only |
 | GET | `/tasks/<id>` | admin or owning device |
@@ -59,7 +65,16 @@ Task statuses: `queued → running → done | failed`.
 ## Safety
 
 - Pairing codes and device tokens are stored **only as SHA-256
-  hashes** in SQLite; raw values are shown once at creation.
+  hashes** in SQLite; raw values are shown once at creation. Codes
+  expire after **300 s** and expired codes are purged on mint.
+- Devices carry **scopes** (`status/screen/control/clipboard/files/
+  admin`, same vocabulary as the Windows agent). Tasks queue only
+  for devices with `control` (screen-read tasks: `screen` or
+  `control`).
+- **Revoke** kills a device's token immediately and fails its
+  queued/running tasks. Pairing, registration, revoke, scope
+  changes and task lifecycle are recorded in an **audit log**
+  (`GET /audit`, admin only; no tokens/codes ever logged).
 - A device token can see/complete **only its own tasks**.
 - **Delete and payment/OTP/password/PIN tasks are rejected at queue
   time** and never reach a PC. State-changing tasks (create folder,

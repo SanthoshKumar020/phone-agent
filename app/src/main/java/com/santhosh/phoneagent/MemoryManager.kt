@@ -32,3 +32,19 @@ object MemoryManager {
    for(i in 0 until a.length()){val o=a.optJSONObject(i);if(o?.optLong("id")!=id)keep.put(o)};save(c,"reminders",keep)}
  fun clearAll(c:Context)=sp(c).edit().clear().apply()
 }
+// Routines / teach-mode macros + contact aliases (appended: same object via extension fns)
+fun MemoryManager.saveRoutine(c:Context,name:String,steps:String):Boolean{
+ if(Security.isSensitive(steps))return false
+ val sp=c.getSharedPreferences("machi_memory",Context.MODE_PRIVATE)
+ sp.edit().putString("routine_"+name.lowercase().trim(),steps).apply();return true}
+fun MemoryManager.routine(c:Context,name:String):String=
+ c.getSharedPreferences("machi_memory",Context.MODE_PRIVATE).getString("routine_"+name.lowercase().trim(),"")?:""
+fun MemoryManager.routines(c:Context):Map<String,String>{
+ val all=c.getSharedPreferences("machi_memory",Context.MODE_PRIVATE).all
+ return all.filterKeys{it.startsWith("routine_")}.mapKeys{it.key.removePrefix("routine_")}.mapValues{it.value.toString()}}
+fun MemoryManager.deleteRoutine(c:Context,name:String)=
+ c.getSharedPreferences("machi_memory",Context.MODE_PRIVATE).edit().remove("routine_"+name.lowercase().trim()).apply()
+fun MemoryManager.setAlias(c:Context,alias:String,contact:String)=
+ c.getSharedPreferences("machi_memory",Context.MODE_PRIVATE).edit().putString("alias_"+alias.lowercase().trim(),contact).apply()
+fun MemoryManager.alias(c:Context,alias:String):String=
+ c.getSharedPreferences("machi_memory",Context.MODE_PRIVATE).getString("alias_"+alias.lowercase().trim(),"")?:""

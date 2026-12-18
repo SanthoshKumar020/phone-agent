@@ -37,3 +37,44 @@ object Prefs {
         sp(ctx).getString("llm_model", "llama-3.3-70b-versatile") ?: "llama-3.3-70b-versatile"
     fun setLlmModel(ctx: Context, v: String) = sp(ctx).edit().putString("llm_model", v.trim()).apply()
 }
+
+/** Explicit assistant FSM: single owner decides mic/floor. Turn IDs drop stale callbacks. */
+enum class MachiState{OFFLINE,INITIALIZING,STANDBY,WAKE_VERIFY,WAKE_WORD_DETECTED,LISTENING,ENDPOINTING,THINKING,EXECUTING,WAITING_FOR_CONFIRMATION,SPEAKING,PAUSED_CALL,ERROR}
+object MachiStatus{
+ @Volatile var state=MachiState.OFFLINE; @Volatile var lastCommand=""
+ @Volatile var turnId=0L; private val allowed=mapOf(
+  MachiState.OFFLINE to setOf(MachiState.INITIALIZING,MachiState.STANDBY),
+  MachiState.INITIALIZING to setOf(MachiState.STANDBY,MachiState.ERROR,MachiState.OFFLINE),
+  MachiState.STANDBY to setOf(MachiState.WAKE_VERIFY,MachiState.WAKE_WORD_DETECTED,MachiState.LISTENING,MachiState.EXECUTING,MachiState.OFFLINE,MachiState.PAUSED_CALL),
+  MachiState.WAKE_VERIFY to setOf(MachiState.WAKE_WORD_DETECTED,MachiState.STANDBY,MachiState.ERROR),
+  MachiState.WAKE_WORD_DETECTED to setOf(MachiState.LISTENING,MachiState.THINKING,MachiState.EXECUTING,MachiState.SPEAKING,MachiState.STANDBY),
+  MachiState.LISTENING to setOf(MachiState.ENDPOINTING,MachiState.THINKING,MachiState.EXECUTING,MachiState.STANDBY,MachiState.ERROR),
+  MachiState.ENDPOINTING to setOf(MachiState.THINKING,MachiState.EXECUTING,MachiState.STANDBY),
+  MachiState.THINKING to setOf(MachiState.EXECUTING,MachiState.SPEAKING,MachiState.WAITING_FOR_CONFIRMATION,MachiState.ERROR,MachiState.STANDBY),
+  MachiState.EXECUTING to setOf(MachiState.SPEAKING,MachiState.WAITING_FOR_CONFIRMATION,MachiState.LISTENING,MachiState.STANDBY,MachiState.ERROR),
+  MachiState.WAITING_FOR_CONFIRMATION to setOf(MachiState.EXECUTING,MachiState.LISTENING,MachiState.SPEAKING,MachiState.STANDBY,MachiState.ERROR),
+  MachiState.SPEAKING to setOf(MachiState.LISTENING,MachiState.STANDBY,MachiState.EXECUTING,MachiState.ERROR),
+  MachiState.PAUSED_CALL to setOf(MachiState.STANDBY,MachiState.OFFLINE),
+  MachiState.ERROR to setOf(MachiState.STANDBY,MachiState.OFFLINE,MachiState.INITIALIZING))
+ @Synchronized fun transition(next:MachiState):Boolean{
+   if(state==next)return true
+   if(allowed[state]?.contains(next)!=true){LogBus.log("FSM blocked $state -> $next");return false}
+   state=next;LogBus.log("State: $next");return true}
+ @Synchronized fun newTurn():Long{turnId++;return turnId}
+ fun isCurrent(id:Long)=id==turnId
+}
+/** Privacy dashboard log: what left device, when, where. Local only, user-clearable. */
+object PrivacyLog{
+ private fun sp(c:Context)=c.getSharedPreferences("machi_privacy",Context.MODE_PRIVATE)
+ fun record(c:Context,what:String,dest:String){try{
+   val a=org.json.JSONArray(sp(c).getString("events","[]"))
+   a.put(org.json.JSONObject().put("at",System.currentTimeMillis()).put("what",what.take(120)).put("dest",dest.take(80)))
+   while(a.length()>100)a.remove(0);sp(c).edit().putString("events",a.toString()).apply()}catch(_:Exception){}}
+ fun events(c:Context):List<String>{return try{val a=org.json.JSONArray(sp(c).getString("events","[]"))
+   (0 until a.length()).map{val o=a.optJSONObject(it);val t=java.text.SimpleDateFormat("d MMM h:mm a",java.util.Locale.ENGLISH).format(java.util.Date(o?.optLong("at")?:0))
+   "$t — ${o?.optString("what")} → ${o?.optString("dest")}"}}catch(_:Exception){emptyList()}}
+ fun clear(c:Context)=sp(c).edit().clear().apply()
+ fun summary(c:Context):String{val e=events(c);return if(e.isEmpty())
+   "Privacy machi: innum edhuvum veliya pogala. Local commands phone laye dhaan."
+   else "Privacy log machi, last ${minOf(e.size,5)}: "+e.takeLast(5).joinToString(". ")}
+}

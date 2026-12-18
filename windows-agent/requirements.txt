@@ -1,3 +1,15 @@
 # MACHI Windows agent runs on the Python standard library alone.
-# Optional, only for richer CPU/RAM/battery readings:
+# Everything below is OPTIONAL — uncomment what you want, then
+# `pip install -r requirements.txt`.
+#
+# UIA screen control (screen la enna irukku / click / type / scroll
+# by element name). Windows only; without it those commands reply
+# with a fallback message and the rest of the agent still works:
+# pywinauto>=0.6.8; sys_platform == "win32"
+#
+# Pairing QR code printed in the console (the machi://pair payload
+# line is always printed, QR or not):
+# qrcode>=7.4
+#
+# Richer CPU/RAM/battery readings:
 # psutil>=5.9

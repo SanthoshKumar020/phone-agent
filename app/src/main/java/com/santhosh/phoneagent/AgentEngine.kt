@@ -1,9 +1,16 @@
 package com.santhosh.phoneagent
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import java.util.ArrayDeque
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Executes parsed commands step by step.
@@ -11,6 +18,18 @@ import java.util.concurrent.Executors
  *  - Confirm (voice yes/no + overlay buttons) before sending a WhatsApp
  *    message and before adding/ordering food.
  *  - Stop before payment/checkout. Never type OTP, password, PIN or card.
+ *  - Ambiguous contact names are never guessed: the user picks by voice.
+ *
+ * Cancellation: every utterance runs under a generation number. stop()
+ * bumps the generation, interrupts the worker Future and stops
+ * listening; every wait/confirm/step checks the generation, so a
+ * stopped run cannot act afterwards even if it was mid-wait.
+ *
+ * Parent-provided APIs used here (Core.kt / MemoryManager.kt):
+ *  - MemoryManager.saveRoutine(ctx, name, stepsRaw): Boolean
+ *  - MemoryManager.routines(ctx): Map<String, String>  (name -> stepsRaw)
+ *  - PrivacyLog.record(ctx, action, detail)
+ *  - PrivacyLog.summary(ctx): String
  */
 class AgentEngine(
     private val ctx: Context,
@@ -23,37 +42,115 @@ class AgentEngine(
     @Volatile var busy = false
         private set
     @Volatile private var cancelled = false
+    private val generation = AtomicLong(0)
+    private val activeGeneration = AtomicLong(-1)
+    @Volatile private var currentFuture: Future<*>? = null
+
+    // ------------------------------------------------------------ undo stack
+
+    private data class UndoAction(val description: String, val action: () -> Boolean)
+
+    private val undoStack = ArrayDeque<UndoAction>()
+
+    private fun pushUndo(description: String, action: () -> Boolean) {
+        synchronized(undoStack) {
+            undoStack.addLast(UndoAction(description, action))
+            while (undoStack.size > 20) undoStack.removeFirst()
+        }
+    }
+
+    private fun doUndo() {
+        val undo = synchronized(undoStack) {
+            if (undoStack.isEmpty()) null else undoStack.removeLast()
+        }
+        if (undo == null) {
+            voice.speak("Undo panna onnum illa machi")
+            return
+        }
+        val ok = try {
+            undo.action()
+        } catch (_: Exception) {
+            false
+        }
+        PrivacyLog.record(ctx, "undo", undo.description)
+        voice.speak(
+            if (ok) "Undo panniten machi: ${undo.description}"
+            else "Adha undo panna mudiyala machi: ${undo.description}"
+        )
+    }
+
+    // ------------------------------------------------------------ lifecycle
 
     fun stop() {
+        generation.incrementAndGet()
         cancelled = true
         busy = false
+        currentFuture?.cancel(true)
+        voice.stopListening()
         voice.speak("Seri machi, niruthiten")
     }
 
+    /** Stop requested from inside the worker itself: no self-interrupt. */
+    private fun stopFromWorker() {
+        generation.incrementAndGet()
+        cancelled = true
+        voice.stopListening()
+        voice.speak("Seri machi, niruthiten")
+    }
+
+    private fun alive(): Boolean =
+        !cancelled && activeGeneration.get() == generation.get()
+
+    private fun checkAlive() {
+        if (!alive()) throw CancellationException("stopped")
+    }
+
     fun handleUtterance(utterance: String) {
+        // Stop works even while busy — that is the whole point of it.
+        if (CommandParser.isStopPhrase(utterance)) {
+            stop()
+            return
+        }
         if (busy) {
             voice.speak("Oru nimisham machi, velai nadakkudhu")
             return
         }
         busy = true
         cancelled = false
-        worker.execute {
+        val gen = generation.incrementAndGet()
+        val task = java.util.concurrent.FutureTask<Unit> {
+            activeGeneration.set(gen)
             try {
                 var cmd = CommandParser.parse(utterance)
                 if (cmd is AgentCommand.Unknown) {
                     LlmParser.parse(ctx, utterance)?.let { cmd = it }
                 }
+                checkAlive()
                 LogBus.log("Command: $cmd")
-                Brain.clarification(cmd)?.let{voice.speak(it);MemoryManager.history(ctx,utterance,it);return@execute}
-                execute(cmd)
-                MemoryManager.history(ctx,utterance,Brain.describe(cmd))
+                val clarification = Brain.clarification(cmd)
+                if (clarification != null) {
+                    voice.speak(clarification)
+                    MemoryManager.history(ctx, utterance, clarification)
+                } else {
+                    execute(cmd)
+                    MemoryManager.history(ctx, utterance, Brain.describe(cmd))
+                }
+            } catch (_: CancellationException) {
+                Thread.interrupted() // clear flag so the executor stays usable
+                LogBus.log("Command stopped (generation $gen)")
             } catch (e: Exception) {
                 LogBus.log("Engine error: ${e.message}")
-                voice.speak("Sorry machi, error aachu. Marupadiyum try pannu")
+                if (alive()) {
+                    voice.speak("Sorry machi, error aachu. Marupadiyum try pannu")
+                }
             } finally {
-                busy = false
+                // Only the current generation may clear busy; a stopped
+                // run unwinding late must not unblock a newer command.
+                if (generation.get() == gen) busy = false
             }
         }
+        currentFuture = task
+        worker.execute(task)
     }
 
     private fun svc(): AgentAccessibilityService? {
@@ -64,33 +161,46 @@ class AgentEngine(
         return s
     }
 
+    /** Interruptible pause; only where no screen event can be waited on. */
     private fun sleep(ms: Long) {
         var left = ms
-        while (left > 0 && !cancelled) {
+        while (left > 0) {
+            checkAlive()
             val step = minOf(left, 200L)
-            Thread.sleep(step)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                checkAlive() // throws if this was a stop
+            }
             left -= step
         }
+        checkAlive()
+    }
+
+    /** Settle wait instead of a fixed sleep after an action. */
+    private fun settle(timeoutMs: Long = 2500, quietMs: Long = 150) {
+        val s = AgentAccessibilityService.instance
+        if (s == null) {
+            sleep(300)
+            return
+        }
+        s.waitForSettle(timeoutMs, quietMs)
+        checkAlive()
     }
 
     /** Wait until text appears on screen (or timeout). */
     private fun waitForText(text: String, timeoutMs: Long = 8000): Boolean {
-        val end = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < end && !cancelled) {
-            val s = AgentAccessibilityService.instance ?: return false
-            if (s.findNode(text) != null) return true
-            Thread.sleep(400)
-        }
-        return false
+        val s = AgentAccessibilityService.instance ?: return false
+        val found = s.waitForText(text, timeoutMs) { alive() }
+        checkAlive()
+        return found
     }
 
     private fun waitForPackage(pkg: String, timeoutMs: Long = 10000): Boolean {
-        val end = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < end && !cancelled) {
-            if (AgentAccessibilityService.instance?.currentPackage() == pkg) return true
-            Thread.sleep(400)
-        }
-        return false
+        val s = AgentAccessibilityService.instance ?: return false
+        val found = s.waitForPackage(pkg, timeoutMs) { alive() }
+        checkAlive()
+        return found
     }
 
     /** Ask confirmation by voice AND overlay buttons. Blocks worker thread. */
@@ -118,27 +228,186 @@ class AgentEngine(
         }
         synchronized(lock) {
             val end = System.currentTimeMillis() + 30000
-            while (answer == null && System.currentTimeMillis() < end && !cancelled) {
-                lock.wait(500)
+            while (answer == null && System.currentTimeMillis() < end) {
+                checkAlive()
+                try {
+                    lock.wait(500)
+                } catch (_: InterruptedException) {
+                    checkAlive()
+                }
             }
         }
         voice.stopListening()
+        checkAlive()
         val ok = answer == true
         LogBus.log("Confirm '$question' -> $ok")
         return ok
     }
 
-    private fun execute(cmd: AgentCommand) {
+    /**
+     * Voice choice among numbered options (contact disambiguation).
+     * Accepts "1/2/3", "one/two", "onnu/rendu/moonu", or the name.
+     * Returns the 0-based index, or null on timeout/no match.
+     */
+    private fun listenChoice(question: String, options: List<String>): Int? {
+        voice.speak(question)
+        val lock = Object()
+        var picked: Int? = null
+        var heardAny = false
+        val delayMs = (1200 + question.length * 45L).coerceIn(1600, 7000)
+        main.postDelayed({
+            voice.listen(
+                onResult = { heard ->
+                    val index = parseChoice(heard, options)
+                    synchronized(lock) {
+                        heardAny = true
+                        if (picked == null) picked = index
+                        lock.notifyAll()
+                    }
+                },
+                onError = {
+                    synchronized(lock) { heardAny = true; lock.notifyAll() }
+                }
+            )
+        }, delayMs)
+        synchronized(lock) {
+            val end = System.currentTimeMillis() + 25000
+            while (!heardAny && System.currentTimeMillis() < end) {
+                checkAlive()
+                try {
+                    lock.wait(500)
+                } catch (_: InterruptedException) {
+                    checkAlive()
+                }
+            }
+        }
+        voice.stopListening()
+        checkAlive()
+        LogBus.log("Voice choice -> $picked of $options")
+        return picked
+    }
+
+    private fun parseChoice(heard: String, options: List<String>): Int? {
+        val h = heard.lowercase().trim()
+        Regex("\\d+").find(h)?.value?.toIntOrNull()?.let { n ->
+            if (n in 1..options.size) return n - 1
+        }
+        val numberWords = listOf(
+            listOf("one", "onnu", "ondru", "first", "mudhal"),
+            listOf("two", "rendu", "irandu", "second", "rendavadhu"),
+            listOf("three", "moonu", "moondru", "third", "moonavadhu"),
+            listOf("four", "naalu", "fourth"),
+            listOf("five", "anju", "fifth")
+        )
+        for ((index, words) in numberWords.withIndex()) {
+            if (index >= options.size) break
+            if (words.any { h == it || h.startsWith("$it ") || h.endsWith(" $it") }) return index
+        }
+        // Or the user just said the name again.
+        val best = options.withIndex()
+            .map { it.index to ContactResolver.score(h, it.value) }
+            .maxByOrNull { it.second }
+        return if (best != null && best.second >= 0.80) best.first else null
+    }
+
+    // ------------------------------------------------------- contact resolve
+
+    private data class ResolvedContact(val name: String, val phone: String?)
+
+    /**
+     * Resolve a spoken name against device contacts. AUTO uses the
+     * canonical name, ASK makes the user pick by voice, NONE falls back
+     * to the raw spoken name (WhatsApp titles can differ from contacts,
+     * and permission may be missing). Null = user did not pick: abort.
+     */
+    private fun resolveContact(spoken: String): ResolvedContact? {
+        val resolution = try {
+            DeviceContacts.resolve(ctx, spoken)
+        } catch (e: Exception) {
+            LogBus.log("Contact resolve failed: ${e.message}")
+            return ResolvedContact(spoken, null)
+        }
+        return when (resolution.decision) {
+            ContactResolver.Decision.AUTO -> {
+                val best = resolution.best!!.candidate
+                LogBus.log("Contact '$spoken' -> '${best.displayName}' (auto)")
+                ResolvedContact(best.displayName, best.phone)
+            }
+            ContactResolver.Decision.ASK -> {
+                val options = resolution.alternatives
+                    .filter { it.score >= 0.55 }.take(4)
+                    .ifEmpty { listOfNotNull(resolution.best) }
+                val names = options.map { it.candidate.displayName }
+                val question = buildString {
+                    append("Machi, ${names.size} peru match aaguranga: ")
+                    names.forEachIndexed { i, name -> append("${i + 1} $name. ") }
+                    append("Endha number nu sollu, illa pera sollu")
+                }
+                val picked = listenChoice(question, names)
+                if (picked == null) {
+                    voice.speak("Seri machi, yaarunu confirm aagala, anupala")
+                    null
+                } else {
+                    val chosen = options[picked].candidate
+                    PrivacyLog.record(ctx, "contact_disambiguated", chosen.displayName)
+                    ResolvedContact(chosen.displayName, chosen.phone)
+                }
+            }
+            ContactResolver.Decision.NONE -> ResolvedContact(spoken, null)
+        }
+    }
+
+    // -------------------------------------------------------------- execute
+
+    private fun execute(cmd: AgentCommand, routineDepth: Int = 0) {
+        checkAlive()
         when (cmd) {
-            is AgentCommand.Stop -> stop()
-            is AgentCommand.Back -> { svc()?.back(); voice.speak("Back poiten") }
-            is AgentCommand.Home -> { svc()?.home(); voice.speak("Home") }
-            is AgentCommand.ScrollDown -> { svc()?.scrollForward(); }
-            is AgentCommand.ScrollUp -> { svc()?.scrollBackward(); }
+            is AgentCommand.Stop -> stopFromWorker()
+            is AgentCommand.Undo -> doUndo()
+            is AgentCommand.Back -> {
+                svc()?.back()
+                pushUndo("back") { false }
+                voice.speak("Back poiten")
+            }
+            is AgentCommand.Home -> {
+                svc()?.home()
+                pushUndo("home") { false }
+                voice.speak("Home")
+            }
+            is AgentCommand.ScrollDown -> {
+                if (svc()?.scrollForward() == true) {
+                    pushUndo("scroll down") { AgentAccessibilityService.instance?.scrollBackward() == true }
+                }
+            }
+            is AgentCommand.ScrollUp -> {
+                if (svc()?.scrollBackward() == true) {
+                    pushUndo("scroll up") { AgentAccessibilityService.instance?.scrollForward() == true }
+                }
+            }
+            is AgentCommand.ScrollUntil -> {
+                val s = svc() ?: return
+                val found = s.scrollUntil(cmd.text) { alive() }
+                checkAlive()
+                if (found) {
+                    pushUndo("scroll until ${cmd.text}") {
+                        AgentAccessibilityService.instance?.scrollBackward() == true
+                    }
+                    voice.speak("${cmd.text} vandhuruchu machi")
+                } else {
+                    voice.speak("${cmd.text} scroll panni paathen machi, kidaikala")
+                }
+            }
             is AgentCommand.ReadScreen -> readScreen()
             is AgentCommand.TapText -> {
                 val s = svc() ?: return
-                if (!s.clickText(cmd.text)) voice.speak("${cmd.text} screen la illa machi")
+                if (s.clickText(cmd.text) || VisionFallback.onTapMiss(s, cmd.text)) {
+                    pushUndo("tap ${cmd.text}") {
+                        AgentAccessibilityService.instance?.back() == true
+                    }
+                    settle(1500)
+                } else {
+                    voice.speak("${cmd.text} screen la illa machi")
+                }
             }
             is AgentCommand.TypeText -> {
                 if (isSensitive(cmd.text)) {
@@ -146,11 +415,24 @@ class AgentEngine(
                     return
                 }
                 val s = svc() ?: return
-                if (!s.typeIntoField(cmd.text)) voice.speak("Type panna box illa machi")
+                val previous = s.findEditable()?.text?.toString().orEmpty()
+                    .takeIf { !Security.isSensitive(it) }.orEmpty()
+                if (s.typeIntoField(cmd.text)) {
+                    pushUndo("type text") {
+                        AgentAccessibilityService.instance?.typeIntoField(previous) == true
+                    }
+                } else {
+                    voice.speak("Type panna box illa machi")
+                }
             }
             is AgentCommand.OpenApp -> {
                 voice.speak("${cmd.appName} open pandren")
-                if (!AppLauncher.openApp(ctx, cmd.appName)) {
+                if (AppLauncher.openApp(ctx, cmd.appName)) {
+                    pushUndo("open ${cmd.appName}") {
+                        AgentAccessibilityService.instance?.home() == true
+                    }
+                    settle(3000)
+                } else {
                     voice.speak("${cmd.appName} app kandupidikka mudiyala machi")
                 }
             }
@@ -158,23 +440,79 @@ class AgentEngine(
             is AgentCommand.ZomatoOrder -> zomato(cmd.dish)
             is AgentCommand.ChatGptAsk -> chatGpt(cmd.question)
 
-            is AgentCommand.Multi -> cmd.parts.forEach{ if(!cancelled){execute(it);sleep(1200)} }
+            is AgentCommand.RoutineSave -> {
+                if (routineDepth > 0) {
+                    voice.speak("Routine kulla routine save panna mudiyadhu machi")
+                } else if (Security.isSensitive(cmd.stepsRaw)) {
+                    voice.speak("Adhula sensitive vishayam irukku machi, routine save panna maaten")
+                } else if (MemoryManager.saveRoutine(ctx, cmd.name, cmd.stepsRaw)) {
+                    pushUndo("save routine ${cmd.name}") {
+                        MemoryManager.deleteRoutine(ctx, cmd.name); true
+                    }
+                    PrivacyLog.record(ctx, "routine_save", cmd.name)
+                    voice.speak(
+                        "${cmd.name} routine save panniten machi. " +
+                            "'routine ${cmd.name} run pannu' nu sonna seiven"
+                    )
+                } else {
+                    voice.speak("Routine save aagala machi")
+                }
+            }
+            is AgentCommand.RoutineRun -> runRoutine(cmd.name, routineDepth)
+            is AgentCommand.PrivacyDashboard -> {
+                val summary = PrivacyLog.summary(ctx)
+                LogBus.log("Privacy dashboard: $summary")
+                PrivacyLog.record(ctx, "privacy_dashboard", "local")
+                voice.speak(summary.take(600))
+            }
+            is AgentCommand.HealthCheck -> healthCheck()
+
+            is AgentCommand.Multi -> cmd.parts.forEach {
+                checkAlive()
+                execute(it, routineDepth)
+                settle(1500)
+            }
             is AgentCommand.CallContact -> {
-                if(confirm("${cmd.name} ku call pannava machi?")){PhoneActions.call(ctx,cmd.name);voice.speak("Dialer open panniten, call button neeye press pannu")}
-                else voice.speak("Seri machi, call pannala")}
-            is AgentCommand.Reminder -> {val at=System.currentTimeMillis()+cmd.minutesFromNow*60000
-                val r=MemoryManager.addReminder(ctx,cmd.text,at);PhoneActions.scheduleReminder(ctx,r)
-                voice.speak("Reminder set machi: ${cmd.text}, ${cmd.minutesFromNow} nimisham la")}
+                val resolved = resolveContact(cmd.name) ?: return
+                if (confirm("${resolved.name} ku call pannava machi?")) {
+                    PhoneActions.call(ctx, resolved.phone ?: resolved.name)
+                    pushUndo("call ${resolved.name}") {
+                        AgentAccessibilityService.instance?.back() == true
+                    }
+                    voice.speak("Dialer open panniten, call button neeye press pannu")
+                } else voice.speak("Seri machi, call pannala")
+            }
+            is AgentCommand.Reminder -> {
+                val at = System.currentTimeMillis() + cmd.minutesFromNow * 60000
+                val r = MemoryManager.addReminder(ctx, cmd.text, at)
+                PhoneActions.scheduleReminder(ctx, r)
+                pushUndo("reminder ${cmd.text}") {
+                    MemoryManager.removeReminder(ctx, r.id); true
+                }
+                voice.speak("Reminder set machi: ${cmd.text}, ${cmd.minutesFromNow} nimisham la")
+            }
             is AgentCommand.Timer -> {PhoneActions.timer(ctx,cmd.minutes);voice.speak("${cmd.minutes} nimisham timer set machi")}
-            is AgentCommand.OpenWebsite -> {PhoneActions.openWebsite(ctx,cmd.url);voice.speak("Website open pandren")}
-            is AgentCommand.WebSearch -> {PhoneActions.webSearch(ctx,cmd.query);voice.speak("${cmd.query} search pandren")}
+            is AgentCommand.OpenWebsite -> {
+                PhoneActions.openWebsite(ctx, cmd.url)
+                pushUndo("open website") { AgentAccessibilityService.instance?.back() == true }
+                voice.speak("Website open pandren")
+            }
+            is AgentCommand.WebSearch -> {
+                PhoneActions.webSearch(ctx, cmd.query)
+                pushUndo("web search") { AgentAccessibilityService.instance?.back() == true }
+                voice.speak("${cmd.query} search pandren")
+            }
             is AgentCommand.Briefing -> voice.speak(Briefing.briefing(ctx))
             is AgentCommand.Weather -> voice.speak(Briefing.weather(MemoryManager.pref(ctx,"city","Chennai")))
             is AgentCommand.News -> voice.speak(Briefing.news())
             is AgentCommand.PhoneStatus -> voice.speak(PhoneActions.status(ctx)+". "+DeviceLink.laptopStatus(ctx))
             is AgentCommand.ReadNotifications -> {val n=NotificationStore.recent(5)
                 voice.speak(if(n.isEmpty())"Notification onnum illa machi, illa permission kudukaala" else n.joinToString(". "))}
-            is AgentCommand.MemorySave -> voice.speak(if(MemoryManager.remember(ctx,cmd.text))"Nyabagam vechiten machi" else "Adhu sensitive machi, save panna maaten")
+            is AgentCommand.MemorySave -> {
+                val saved = MemoryManager.remember(ctx, cmd.text)
+                if (saved) pushUndo("remember") { MemoryManager.forget(ctx, cmd.text) > 0 }
+                voice.speak(if (saved) "Nyabagam vechiten machi" else "Adhu sensitive machi, save panna maaten")
+            }
             is AgentCommand.MemoryRecall -> {val f=MemoryManager.facts(ctx);val last=MemoryManager.lastHistory(ctx)
                 voice.speak(buildString{if(f.isNotEmpty())append("Nyabagam irukku: "+f.takeLast(5).joinToString(", ")+". ")
                   if(last.isNotBlank())append("Last time ketadhu: $last. ")
@@ -185,14 +523,100 @@ class AgentEngine(
                 if(risky&&!confirm("Laptop la '${cmd.command}' pannava machi? Confirm pannu"))
                     voice.speak("Seri machi, laptop la pannala")
                 else voice.speak(DeviceLink.sendToLaptop(ctx,cmd.command,confirmed=risky))}
-            is AgentCommand.MediaControl -> {PhoneActions.media(ctx,cmd.action);voice.speak("Seri machi")}
-            is AgentCommand.Flashlight -> voice.speak(if(PhoneActions.flashlight(ctx,cmd.on))"Torch ${if(cmd.on)"on" else "off"} machi" else "Torch work aagala machi")
-            is AgentCommand.OpenSettings -> {PhoneActions.settings(ctx,cmd.page);voice.speak("Settings open pandren")}
+            is AgentCommand.MediaControl -> {
+                PhoneActions.media(ctx, cmd.action)
+                val inverse = when (cmd.action) {
+                    "volume_up" -> "volume_down"
+                    "volume_down" -> "volume_up"
+                    "next" -> "previous"
+                    "previous" -> "next"
+                    "play" -> "pause"
+                    "pause" -> "play"
+                    else -> null
+                }
+                if (inverse != null) pushUndo("media ${cmd.action}") {
+                    PhoneActions.media(ctx, inverse); true
+                }
+                voice.speak("Seri machi")
+            }
+            is AgentCommand.Flashlight -> {
+                val ok = PhoneActions.flashlight(ctx, cmd.on)
+                if (ok) pushUndo("torch") { PhoneActions.flashlight(ctx, !cmd.on) }
+                voice.speak(if (ok) "Torch ${if (cmd.on) "on" else "off"} machi" else "Torch work aagala machi")
+            }
+            is AgentCommand.OpenSettings -> {
+                PhoneActions.settings(ctx, cmd.page)
+                pushUndo("open settings") { AgentAccessibilityService.instance?.back() == true }
+                voice.speak("Settings open pandren")
+            }
             is AgentCommand.ShareText -> {if(confirm("Share pannava machi?"))PhoneActions.share(ctx,cmd.text)}
             is AgentCommand.Unknown -> {
                 voice.speak("Puriyala machi. WhatsApp message, Zomato order, ChatGPT kelvi, illa app open nu sollu")
             }
         }
+    }
+
+    private fun runRoutine(name: String, routineDepth: Int) {
+        if (routineDepth >= 2) {
+            voice.speak("Routine romba deep aagudhu machi, niruthiten")
+            return
+        }
+        val routines = MemoryManager.routines(ctx)
+        val stepsRaw = routines[name]
+            ?: routines.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+            ?: routines.entries.firstOrNull {
+                ContactResolver.normalize(it.key) == ContactResolver.normalize(name)
+            }?.value
+        if (stepsRaw.isNullOrBlank()) {
+            val known = routines.keys.joinToString(", ")
+            voice.speak(
+                if (known.isEmpty()) "$name routine illa machi, munaadi teach pannu"
+                else "$name routine illa machi. Irukkuradhu: $known"
+            )
+            return
+        }
+        PrivacyLog.record(ctx, "routine_run", name)
+        voice.speak("$name routine start pandren machi")
+        val steps = stepsRaw
+            .split(Regex("(?i)\\s+(?:apram|then|aduthu)\\s+|\\s*;\\s*|\\n"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        for (step in steps) {
+            checkAlive()
+            val stepCmd = CommandParser.parse(step)
+            if (stepCmd is AgentCommand.Unknown) {
+                LogBus.log("Routine '$name': puriyadha step '$step', skip")
+                continue
+            }
+            execute(stepCmd, routineDepth + 1)
+            settle(1500)
+        }
+        voice.speak("$name routine mudinjidhu machi")
+    }
+
+    private fun healthCheck() {
+        val accessibility = AgentAccessibilityService.instance != null
+        val mic = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val contacts = DeviceContacts.hasPermission(ctx)
+        val overlay = Settings.canDrawOverlays(ctx)
+        val routineCount = try {
+            MemoryManager.routines(ctx).size
+        } catch (_: Exception) {
+            0
+        }
+        val report = buildString {
+            append("Health check machi. ")
+            append(if (accessibility) "Accessibility on. " else "Accessibility off, on pannu. ")
+            append(if (mic) "Mic permission irukku. " else "Mic permission illa. ")
+            append(if (contacts) "Contacts permission irukku. " else "Contacts permission illa, peru confirm panna mudiyadhu. ")
+            append(if (overlay) "Overlay permission irukku. " else "Overlay permission illa. ")
+            append("$routineCount routine save aayirukku. ")
+            append(if (accessibility && mic) "Ellam ok machi." else "Mela sonna permission check pannu machi.")
+        }
+        LogBus.log(report)
+        PrivacyLog.record(ctx, "health_check", "local")
+        voice.speak(report)
     }
 
     private fun isSensitive(text: String): Boolean {
@@ -208,21 +632,23 @@ class AgentEngine(
     }
 
     // ---------------------------------------------------------------- WhatsApp
-    private fun whatsApp(contact: String, message: String) {
+    private fun whatsApp(spokenContact: String, message: String) {
         val s = svc() ?: return
+        val resolved = resolveContact(spokenContact) ?: return
+        val contact = resolved.name
         voice.speak("WhatsApp la $contact ku message ready pandren")
         if (!AppLauncher.openApp(ctx, "WhatsApp")) {
             voice.speak("WhatsApp open aagala machi"); return
         }
         waitForPackage("com.whatsapp", 10000)
-        sleep(1800)
+        settle(3000)
         // Dismiss common popups.
         s.clickAnyOf(listOf("Not now", "Later", "Skip", "Continue"))
-        sleep(600)
+        settle(1200)
 
         // Open search (icon description varies by version/language).
         val searched = s.clickAnyOf(listOf("Search", "Search…", "Ask Meta AI or Search"))
-        sleep(if (searched) 1200 else 400)
+        settle(if (searched) 2000 else 800)
         if (!s.typeIntoField(contact, "search")) {
             // Maybe already in a chat list without search field; try tapping contact directly.
             if (!s.clickText(contact)) {
@@ -230,25 +656,35 @@ class AgentEngine(
                 return
             }
         } else {
-            sleep(1600)
+            // Wait for the contact row itself, not a fixed delay.
+            waitForText(contact, 6000)
+            settle(1500)
             if (!s.clickText(contact)) {
                 voice.speak("$contact list la illa machi, peru correct-a sollu")
                 return
             }
         }
-        sleep(1500)
+        settle(2500)
         // Type into the message box.
         val typed = s.typeIntoField(message, "message") || s.typeIntoField(message)
         if (!typed) {
             voice.speak("Message box illa machi")
             return
         }
-        sleep(600)
+        pushUndo("WhatsApp draft") {
+            AgentAccessibilityService.instance?.typeIntoField("", "message") == true
+        }
+        settle(1200)
         if (!confirm("$contact ku '$message' anupava machi? Aama illa nu sollu, illa button press pannu")) {
             voice.speak("Seri machi, anupala. Message box la irukku, neeye paathu anupu")
             return
         }
+        checkAlive()
         val sent = s.clickAnyOf(listOf("Send", "Send message"))
+        if (sent) {
+            PrivacyLog.record(ctx, "whatsapp_send", "WhatsApp")
+            pushUndo("WhatsApp message to $contact") { false } // cannot unsend
+        }
         voice.speak(if (sent) "Anupitachu machi" else "Send button theriyala machi, neeye press pannu")
     }
 
@@ -260,41 +696,46 @@ class AgentEngine(
             voice.speak("Zomato open aagala machi"); return
         }
         waitForPackage("com.application.zomato", 12000)
-        sleep(2500)
+        settle(4000)
         s.clickAnyOf(listOf("Skip", "Not now", "Later", "Allow", "Continue", "Got it"))
-        sleep(800)
+        settle(1500)
 
         // Tap search bar, type dish.
         s.clickAnyOf(listOf("Search", "Search for", "Restaurant name, cuisine, or a dish"))
-        sleep(1200)
+        settle(2000)
         if (!s.typeIntoField(dish, "search")) {
             if (!s.typeIntoField(dish)) {
                 voice.speak("Search box illa machi, location set pannirukkiya nu paaru")
                 return
             }
         }
-        sleep(2000)
+        waitForText(dish, 6000)
+        settle(2500)
         // Tap first matching dish/restaurant result.
         if (!s.clickText(dish)) {
-            s.scrollForward(); sleep(1000)
-            if (!s.clickText(dish)) {
+            s.scrollForward()
+            settle(1800)
+            if (!s.clickText(dish) && !VisionFallback.onTapMiss(s, dish)) {
                 voice.speak("$dish results vandhirukku machi, screen paathu select pannu")
                 return
             }
         }
-        sleep(2500)
+        settle(4000)
         // Try ADD button if visible.
         val added = s.clickAnyOf(listOf("ADD", "Add", "ADD +"))
-        sleep(1200)
+        settle(2000)
         // Customisation sheet may appear; never auto-confirm paid extras blindly.
         if (s.findNode("Add item") != null || s.findNode("Continue") != null) {
             voice.speak("Options vandhirukku machi, screen paathu select pannu. Payment varaikkum naan poga maaten")
             return
         }
         if (added) {
+            pushUndo("add $dish to cart") {
+                AgentAccessibilityService.instance?.back() == true
+            }
             if (confirm("$dish cart la add panniten. Cart open pannava machi? Payment neeye dhaan pannanum")) {
                 s.clickAnyOf(listOf("View cart", "Go to cart", "Cart", "Proceed"))
-                sleep(1500)
+                settle(2500)
                 voice.speak("Cart ready machi. Order place panna payment neeye confirm pannu, naan stop pandren")
             } else {
                 voice.speak("Seri machi, cart la irukku")
@@ -312,9 +753,9 @@ class AgentEngine(
             voice.speak("ChatGPT app illa machi, install pannirukkiya nu paaru"); return
         }
         waitForPackage("com.openai.chatgpt", 12000)
-        sleep(2500)
+        settle(4000)
         s.clickAnyOf(listOf("Continue", "Skip", "Not now", "Get started", "Log in later"))
-        sleep(800)
+        settle(1500)
         val before = s.screenTexts().toSet()
 
         val typed = s.typeIntoField(question, "message") ||
@@ -323,18 +764,24 @@ class AgentEngine(
             voice.speak("ChatGPT la type panna box illa machi, login pannirukkiya nu paaru")
             return
         }
-        sleep(700)
+        settle(1200)
         val sent = s.clickAnyOf(listOf("Send", "Send message", "Submit"))
         if (!sent) {
             voice.speak("Send button theriyala machi")
             return
         }
+        pushUndo("ChatGPT question") {
+            AgentAccessibilityService.instance?.back() == true
+        }
         voice.speak("Kelvi anupiten, answer varudhu")
         // Wait for new long text (the answer) to appear, up to ~45s.
+        // Streaming keeps firing events, so each settle timeout is a
+        // chance to check; a quiet screen means streaming finished.
         var answer = ""
         val end = System.currentTimeMillis() + 45000
-        while (System.currentTimeMillis() < end && !cancelled) {
-            sleep(3000)
+        while (System.currentTimeMillis() < end) {
+            checkAlive()
+            settle(3500, quietMs = 900)
             val now = s.screenTexts()
             val fresh = now.filter {
                 it !in before && it.length > 40 &&
@@ -343,7 +790,7 @@ class AgentEngine(
             if (fresh.isNotEmpty()) {
                 answer = fresh.maxByOrNull { it.length } ?: ""
                 // Give streaming a little more time, then take the longest.
-                sleep(4000)
+                settle(6000, quietMs = 1200)
                 val later = s.screenTexts().filter {
                     it !in before && it.length > 40 && !it.contains(question, ignoreCase = true)
                 }

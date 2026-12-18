@@ -10,7 +10,19 @@ Safety model (non-negotiable):
   * No unauthenticated control. Every endpoint except a bare /health
     requires `Authorization: Bearer <token>`. Tokens are generated with
     `secrets` and only their SHA-256 hash is stored on disk.
-  * Pairing code is short-lived, single-use, and rate-limited.
+  * Pairing code is short-lived (300 s), single-use, and rate-limited.
+    The console prints a QR-pairing payload
+    `machi://pair?ip=<lan-ip>&code=<code>&exp=<unix-expiry>` (plus an
+    ASCII QR code when the optional `qrcode` package is installed).
+  * Each paired device carries scopes (status / screen / control /
+    clipboard / files, plus admin only when explicitly requested at
+    pairing). Out-of-scope calls get 403. Devices can be revoked and
+    scopes narrowed over HTTP; every pairing, command, UI action,
+    scope change and revoke lands in an append-only audit log
+    (tokens/codes/typed text are never logged).
+  * Screen control is UIA-first (see machi_uia.py): click / type /
+    scroll by element Name or AutomationId via UIA patterns, with a
+    clear fallback message when pywinauto is not installed.
   * Destructive / state-changing file ops and closing apps require an
     explicit `"confirm": true` in the request.
   * Delete is NEVER executed automatically — always refused.
@@ -38,22 +50,49 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import parse_qs, quote_plus, urlencode, urlparse
 
 try:  # optional, never required
     import psutil  # type: ignore
 except Exception:  # pragma: no cover
     psutil = None  # type: ignore
 
+try:  # optional, only for printing the pairing QR code in the console
+    import qrcode  # type: ignore
+except Exception:
+    qrcode = None  # type: ignore
+
+try:  # sibling module; present in the repo/zip, absent never fatal
+    import machi_uia
+except Exception:  # pragma: no cover
+    machi_uia = None  # type: ignore
+
 DEFAULT_PORT = 8765
-PAIRING_TTL_SECONDS = 600          # 10 minutes
+PAIRING_TTL_SECONDS = 300          # 5 minutes
 MAX_PAIRING_ATTEMPTS = 5
+
+# Device scopes. `admin` (list/revoke/re-scope other devices, read the
+# full audit log) is granted only when explicitly requested at pairing
+# time — the person holding the pairing code is standing at the PC.
+ALL_SCOPES = {"status", "screen", "control", "clipboard", "files", "admin"}
+DEFAULT_SCOPES = ["status", "screen", "control", "clipboard", "files"]
+
+# Which scope(s) a /command intent needs (any one of them).
+INTENT_SCOPES: dict[str, set[str]] = {
+    "system_info": {"status", "control"},
+    "ui_screen": {"screen", "control"},
+    "find_files": {"files", "control"},
+    "organize_downloads": {"files", "control"},
+}
 MAX_BODY_BYTES = 64 * 1024
 MAX_CLIPBOARD_CHARS = 20_000
 MAX_SEARCH_RESULTS = 50
@@ -74,12 +113,88 @@ def _now() -> float:
     return time.time()
 
 
+def validate_scopes(scopes) -> list[str] | None:
+    """Normalise a requested scope list; None if it names unknown scopes."""
+    if scopes is None:
+        return list(DEFAULT_SCOPES)
+    if isinstance(scopes, str):
+        scopes = [s.strip() for s in scopes.split(",") if s.strip()]
+    if not isinstance(scopes, (list, tuple, set)):
+        return None
+    wanted = [str(s).strip().lower() for s in scopes if str(s).strip()]
+    if any(s not in ALL_SCOPES for s in wanted):
+        return None
+    return sorted(set(wanted))
+
+
+def local_ip() -> str:
+    """Best-guess LAN IP for the QR payload (no packet is actually sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+    except Exception:
+        pass
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except Exception:
+        return "127.0.0.1"
+
+
+def pairing_payload(ip: str, code: str, exp: float) -> str:
+    """QR-pairing payload: machi://pair?ip=<ip>&code=<code>&exp=<unix>."""
+    return "machi://pair?" + urlencode(
+        {"ip": ip, "code": code, "exp": int(exp)})
+
+
+def parse_pairing_payload(payload: str) -> dict | None:
+    """Parse/validate a machi://pair payload (for clients and tests)."""
+    try:
+        parsed = urlparse(str(payload).strip())
+    except Exception:
+        return None
+    if parsed.scheme != "machi" or parsed.netloc != "pair":
+        return None
+    qs = parse_qs(parsed.query)
+    ip = (qs.get("ip") or [""])[0]
+    code = (qs.get("code") or [""])[0]
+    try:
+        exp = int((qs.get("exp") or ["0"])[0])
+    except ValueError:
+        return None
+    if not ip or not code or not exp:
+        return None
+    return {"ip": ip, "code": code, "exp": exp,
+            "expired": _now() > exp}
+
+
+def print_pairing_qr(payload: str, out=None) -> bool:
+    """Print an ASCII QR for `payload` if `qrcode` is installed.
+
+    Returns True when a QR was printed. The payload line itself is
+    always printed by the caller, so pairing works without the lib.
+    """
+    out = out or sys.stdout
+    if qrcode is None:
+        print("  (QR code paakka: pip install qrcode — illana mela "
+              "irukkura payload / IP + code manual-a podu)", file=out)
+        return False
+    try:
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(payload)
+        qr.make(fit=True)
+        qr.print_ascii(out=out, invert=True)
+        return True
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------------------
 # Token store — hashes only, never raw tokens
 # --------------------------------------------------------------------------
 
 class TokenStore:
-    """Persists {device_id: {name, token_hash, created_at}} as JSON."""
+    """Persists {device_id: {name, token_hash, scopes, created_at}}."""
 
     def __init__(self, path: Path | None):
         self.path = path
@@ -102,12 +217,14 @@ class TokenStore:
         except Exception:
             pass
 
-    def issue(self, device_name: str) -> tuple[str, str]:
+    def issue(self, device_name: str,
+              scopes: list[str] | None = None) -> tuple[str, str]:
         device_id = secrets.token_hex(8)
         token = secrets.token_urlsafe(32)
         self._devices[device_id] = {
             "name": device_name or "unnamed-device",
             "token_hash": sha256_hex(token),
+            "scopes": validate_scopes(scopes) or list(DEFAULT_SCOPES),
             "created_at": _now(),
         }
         self._save()
@@ -123,12 +240,80 @@ class TokenStore:
                 return device_id
         return None
 
+    @staticmethod
+    def _public(device_id: str, rec: dict) -> dict:
+        # Old token files predate scopes: treat them as default-scoped.
+        return {"device_id": device_id, "name": rec.get("name", ""),
+                "scopes": rec.get("scopes") or list(DEFAULT_SCOPES),
+                "created_at": rec.get("created_at")}
+
+    def record(self, device_id: str | None) -> dict | None:
+        """Public record (never the hash) for one device."""
+        if device_id and device_id in self._devices:
+            return self._public(device_id, self._devices[device_id])
+        return None
+
+    def scopes_for(self, device_id: str | None) -> set[str]:
+        rec = self.record(device_id)
+        return set(rec["scopes"]) if rec else set()
+
+    def list_devices(self) -> list[dict]:
+        return [self._public(did, rec)
+                for did, rec in sorted(
+                    self._devices.items(),
+                    key=lambda kv: kv[1].get("created_at") or 0)]
+
+    def set_scopes(self, device_id: str, scopes) -> dict | None:
+        wanted = validate_scopes(scopes)
+        if wanted is None or device_id not in self._devices:
+            return None
+        self._devices[device_id]["scopes"] = wanted
+        self._save()
+        return self.record(device_id)
+
     def revoke(self, device_id: str) -> bool:
         if device_id in self._devices:
             del self._devices[device_id]
             self._save()
             return True
         return False
+
+
+# --------------------------------------------------------------------------
+# Audit log — append-only JSONL + in-memory ring. Never logs secrets:
+# no tokens, no pairing codes, no typed text (length only).
+# --------------------------------------------------------------------------
+
+class AuditLog:
+    def __init__(self, path: Path | None = None, keep: int = 500):
+        self.path = path
+        self._keep = keep
+        self._entries: list[dict] = []
+        self._lock = threading.Lock()
+
+    def log(self, event: str, device_id: str | None = None,
+            **detail) -> dict:
+        entry = {"ts": datetime.now(timezone.utc).isoformat(),
+                 "event": event, "device_id": device_id, **detail}
+        with self._lock:
+            self._entries.append(entry)
+            del self._entries[:-self._keep]
+            if self.path:
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry) + "\n")
+                except Exception:
+                    pass  # auditing must never break the agent
+        return entry
+
+    def entries(self, limit: int = 100,
+                device_id: str | None = None) -> list[dict]:
+        with self._lock:
+            rows = list(self._entries)
+        if device_id is not None:
+            rows = [r for r in rows if r.get("device_id") == device_id]
+        return rows[-max(1, min(int(limit or 100), self._keep)):]
 
 
 # --------------------------------------------------------------------------
@@ -358,7 +543,8 @@ def parse_command(raw: str) -> dict:
 
     Intents: open_app, open_url, google_search, system_info, find_files,
     organize_downloads, create_folder, rename, move, copy, close_app,
-    terminal, delete (always refused later), sensitive (always refused),
+    terminal, ui_screen, ui_click, ui_type, ui_scroll,
+    delete (always refused later), sensitive (always refused),
     unknown.
     """
     text = _normalise(raw)
@@ -371,6 +557,56 @@ def parse_command(raw: str) -> dict:
         return {"intent": "sensitive"}
     if DELETE_RE.search(text):
         return {"intent": "delete", "text": text}
+
+    # --- UIA screen control ---------------------------------------------
+    # "screen la enna irukku" / "what is on the screen"
+    if re.search(r"screen\s+la\s+enna|enna\s+irukku\s+screen|"
+                 r"what(?:'s| is) on (?:the )?screen|"
+                 r"screen\s+(?:describe|read|paaru|kaattu|sollu)", text):
+        return {"intent": "ui_screen"}
+
+    # Scroll: "scroll", "scroll down", "keezha scroll pannu",
+    # "scroll down in editor"
+    m = re.match(r"^(?:scroll|keezha scroll|mela scroll)"
+                 r"(?:\s+(down|up|left|right|keezha|mela))?"
+                 r"(?:\s+(?:in|la)\s+(.+?))?(?:\s+pannu)?$",
+                 orig, re.IGNORECASE)
+    if m and text.startswith(("scroll", "keezha scroll", "mela scroll")):
+        direction = (m.group(1) or "").lower()
+        if text.startswith("keezha"):
+            direction = "down"
+        elif text.startswith("mela"):
+            direction = "up"
+        direction = {"keezha": "down", "mela": "up"}.get(direction,
+                                                         direction)
+        return {"intent": "ui_scroll",
+                "direction": direction or "down",
+                "target": (m.group(2) or "").strip(" '\"") or None}
+
+    # Type: "type hello", "type hello in search box",
+    # "search box la hello type pannu"
+    m = re.match(r"^type\s+(.+?)(?:\s+(?:in|into|la)\s+(.+?))?$",
+                 orig, re.IGNORECASE)
+    if m:
+        return {"intent": "ui_type", "text": m.group(1).strip(),
+                "target": (m.group(2) or "").strip(" '\"") or None}
+    m = re.match(r"^(.+?)\s+la\s+(.+?)\s+type\s+pannu$", orig,
+                 re.IGNORECASE)
+    if m:
+        return {"intent": "ui_type", "text": m.group(2).strip(),
+                "target": m.group(1).strip(" '\"")}
+
+    # Click: "click save", "click on the save button", "save click pannu",
+    # "click id:saveBtn" (AutomationId lookup)
+    m = re.match(r"^click\s+(?:on\s+)?(?:the\s+)?(.+)$", orig,
+                 re.IGNORECASE) \
+        or re.match(r"^(.+?)\s+(?:click|press)\s+pannu$", orig,
+                    re.IGNORECASE)
+    if m:
+        target = re.sub(r"\s+button$", "", m.group(1).strip(" '\""),
+                        flags=re.IGNORECASE)
+        if target:
+            return {"intent": "ui_click", "target": target}
 
     # Terminal: "run git status", "terminal la git status run pannu"
     m = re.match(r"^(?:run|execute)\s+(.+)$", orig, re.IGNORECASE)
@@ -460,10 +696,17 @@ class Agent:
 
     def __init__(self, home: Path | None = None, mock: bool = False,
                  token_path: Path | None = None, opener=None, runner=None,
-                 clipboard: Clipboard | None = None):
+                 clipboard: Clipboard | None = None,
+                 audit_path: Path | None = None, uia=None):
         self.home = (home or Path.home()).resolve()
         self.mock = mock or os.environ.get("MACHI_MOCK") == "1"
         self.tokens = TokenStore(token_path)
+        if audit_path is None and token_path is not None:
+            audit_path = token_path.parent / "audit.log"
+        self.audit = AuditLog(audit_path)
+        # UIA-first screen control; mock drives the fake element tree.
+        self.uia = uia or (machi_uia.UIAController(mock=self.mock)
+                           if machi_uia is not None else None)
         self.clipboard = clipboard or Clipboard(
             "memory" if self.mock else None)
         self.opened: list[dict] = []          # mock-mode record
@@ -480,21 +723,83 @@ class Agent:
         self._pairing_attempts = 0
         return self._pairing_code
 
-    def pair(self, code: str, device_name: str) -> dict:
+    def pairing_info(self, ip: str | None = None) -> dict:
+        """Current pairing code + QR payload (mints a code if needed)."""
         if not self._pairing_code or _now() > self._pairing_expiry:
-            return {"ok": False, "error": "pairing code expired; "
-                    "restart the agent or press Enter on the PC for a new code"}
+            self.new_pairing_code()
+        ip = ip or local_ip()
+        return {"code": self._pairing_code, "ip": ip,
+                "port": DEFAULT_PORT, "exp": int(self._pairing_expiry),
+                "ttl_seconds": PAIRING_TTL_SECONDS,
+                "payload": pairing_payload(ip, self._pairing_code,
+                                           self._pairing_expiry)}
+
+    def pair(self, code: str, device_name: str, scopes=None) -> dict:
+        wanted = validate_scopes(scopes)
+        if wanted is None:
+            return {"ok": False,
+                    "error": "unknown scope; valid scopes: " +
+                             ", ".join(sorted(ALL_SCOPES))}
+        if not self._pairing_code or _now() > self._pairing_expiry:
+            self.audit.log("pair_failed", reason="expired")
+            return {"ok": False, "error": "pairing code expired "
+                    f"({PAIRING_TTL_SECONDS}s limit); restart the agent "
+                    "or mint a new code from an admin device"}
         if self._pairing_attempts >= MAX_PAIRING_ATTEMPTS:
             self._pairing_code = None
+            self.audit.log("pair_failed", reason="attempt_limit")
             return {"ok": False, "error": "too many pairing attempts; "
                     "generate a new code on the PC"}
         self._pairing_attempts += 1
         if not hmac.compare_digest(str(code).strip(), self._pairing_code):
+            self.audit.log("pair_failed", reason="wrong_code",
+                           attempts=self._pairing_attempts)
             return {"ok": False, "error": "wrong pairing code"}
         self._pairing_code = None  # single-use
-        device_id, token = self.tokens.issue(device_name)
+        device_id, token = self.tokens.issue(device_name, wanted)
+        self.audit.log("paired", device_id=device_id,
+                       name=device_name or "unnamed-device",
+                       scopes=wanted)
         return {"ok": True, "device_id": device_id, "token": token,
+                "scopes": wanted,
                 "note": "store this token on the phone; it is shown once"}
+
+    # -- device admin (scopes / revoke) -------------------------------------
+    def revoke_device(self, actor_id: str, device_id: str) -> dict:
+        if actor_id != device_id and \
+                "admin" not in self.tokens.scopes_for(actor_id):
+            return {"ok": False, "status": 403,
+                    "error": "only the device itself or an admin-scoped "
+                             "device can revoke a device"}
+        if not self.tokens.revoke(device_id):
+            return {"ok": False, "status": 404,
+                    "error": "unknown device_id"}
+        self.audit.log("device_revoked", device_id=device_id,
+                       actor=actor_id)
+        return {"ok": True, "revoked": device_id}
+
+    def set_device_scopes(self, actor_id: str, device_id: str,
+                          scopes) -> dict:
+        wanted = validate_scopes(scopes)
+        if wanted is None:
+            return {"ok": False, "status": 400,
+                    "error": "unknown scope; valid scopes: " +
+                             ", ".join(sorted(ALL_SCOPES))}
+        current = self.tokens.scopes_for(device_id)
+        if not current and self.tokens.record(device_id) is None:
+            return {"ok": False, "status": 404,
+                    "error": "unknown device_id"}
+        is_admin = "admin" in self.tokens.scopes_for(actor_id)
+        if not is_admin and not (actor_id == device_id
+                                 and set(wanted) <= current):
+            return {"ok": False, "status": 403,
+                    "error": "a device may only narrow its own scopes; "
+                             "widening or changing another device needs "
+                             "the admin scope"}
+        record = self.tokens.set_scopes(device_id, wanted)
+        self.audit.log("scopes_changed", device_id=device_id,
+                       actor=actor_id, scopes=wanted)
+        return {"ok": True, "device": record}
 
     # -- path safety -------------------------------------------------------
     def _safe_path(self, raw: str) -> Path | None:
@@ -628,9 +933,89 @@ class Agent:
             return {"ok": False, "argv": argv, "error": "command timed out"}
 
     # -- main entry --------------------------------------------------------
-    def execute(self, raw_text: str, confirm: bool = False) -> dict:
+    def execute(self, raw_text: str, confirm: bool = False,
+                device_id: str | None = None) -> dict:
+        result = self._execute(raw_text, confirm=confirm)
+        # Audit: intent + outcome only. Typed text is never logged.
+        detail: dict = {"intent": result.get("intent"),
+                        "ok": bool(result.get("ok"))}
+        if result.get("intent") == "ui_type":
+            detail["typed_chars"] = result.get("chars")
+        elif result.get("intent") in ("ui_click", "ui_scroll"):
+            detail["target"] = (result.get("target") or {}).get("name")
+            detail["via"] = result.get("via")
+        else:
+            detail["text"] = (raw_text or "")[:120]
+        if result.get("refused"):
+            detail["refused"] = True
+        self.audit.log("command", device_id=device_id, **detail)
+        return result
+
+    def _ui_unavailable(self, intent: str) -> dict:
+        return {"ok": False, "intent": intent, "fallback": True,
+                "message": "Screen control module illa machi "
+                           "(machi_uia.py missing). Agent folder full-a "
+                           "copy pannitu restart pannu."}
+
+    def ui_action(self, action: str, target: str | None = None,
+                  text: str | None = None, direction: str = "down",
+                  device_id: str | None = None,
+                  audit: bool = True) -> dict:
+        """Direct UIA action (for /ui/* endpoints; no text parsing).
+
+        Same refusals as /command: payment/OTP/password targets or
+        typed text are never acted on.
+        """
+        intent = f"ui_{action}"
+        probe = " ".join(p for p in (target, text) if p)
+        if SENSITIVE_RE.search(probe) or DELETE_RE.search(probe):
+            result = {"ok": False, "intent": intent, "refused": True,
+                      "message": "Stopped: payment / OTP / password / "
+                                 "delete steps are always done by you "
+                                 "personally."}
+        elif self.uia is None:
+            result = self._ui_unavailable(intent)
+        elif action == "screen":
+            result = {"intent": intent, **self.uia.screen()}
+        elif action == "click":
+            result = {"intent": intent, **self.uia.click(target or "")}
+        elif action == "type":
+            result = {"intent": intent,
+                      **self.uia.type_text(text or "", target)}
+        elif action == "scroll":
+            result = {"intent": intent,
+                      **self.uia.scroll(direction, target)}
+        else:
+            result = {"ok": False, "intent": intent,
+                      "error": f"unknown ui action {action}"}
+        if audit:
+            self.audit.log(
+                "command", device_id=device_id, intent=intent,
+                ok=bool(result.get("ok")),
+                target=(result.get("target") or {}).get("name"),
+                via=result.get("via"),
+                typed_chars=result.get("chars"),
+                refused=bool(result.get("refused")) or None)
+        return result
+
+    def _execute(self, raw_text: str, confirm: bool = False) -> dict:
         parsed = parse_command(raw_text)
         intent = parsed["intent"]
+
+        if intent in ("ui_screen", "ui_click", "ui_type", "ui_scroll"):
+            if self.uia is None:
+                return self._ui_unavailable(intent)
+            if intent == "ui_screen":
+                result = self.uia.screen()
+            elif intent == "ui_click":
+                result = self.uia.click(parsed["target"])
+            elif intent == "ui_type":
+                result = self.uia.type_text(parsed["text"],
+                                            parsed.get("target"))
+            else:
+                result = self.uia.scroll(parsed.get("direction", "down"),
+                                         parsed.get("target"))
+            return {"intent": intent, **result}
 
         if intent == "sensitive":
             return {"ok": False, "intent": intent, "refused": True,
@@ -673,6 +1058,8 @@ class Agent:
 
         return {"ok": False, "intent": "unknown",
                 "message": "Puriyala / not understood. Try: 'open chrome', "
+                           "'screen la enna irukku', 'click save', "
+                           "'type hello in search', 'scroll down', "
                            "'google la python search pannu', 'system info', "
                            "'find file resume', 'organize downloads'."}
 
@@ -797,13 +1184,26 @@ def make_handler(agent: Agent):
                 else self.headers.get("X-Machi-Token", "").strip()
             return agent.tokens.verify(token)
 
-        def _require_auth(self) -> bool:
-            if self._authed_device():
-                return True
-            self._send(401, {"ok": False,
-                             "error": "unauthorized — pair first, then send "
-                                      "Authorization: Bearer <token>"})
-            return False
+        def _require_auth(self, scopes: set[str] | None = None) -> str | None:
+            """Device id if authed (and in scope); else sends 401/403."""
+            device_id = self._authed_device()
+            if not device_id:
+                agent.audit.log("auth_failed", path=urlparse(self.path).path)
+                self._send(401, {"ok": False,
+                                 "error": "unauthorized — pair first, then "
+                                          "send Authorization: Bearer <token>"})
+                return None
+            if scopes and not (scopes & agent.tokens.scopes_for(device_id)):
+                agent.audit.log("scope_denied", device_id=device_id,
+                                path=urlparse(self.path).path,
+                                needed=sorted(scopes))
+                self._send(403, {"ok": False,
+                                 "error": "device scope illa machi — needs "
+                                          "one of: " + ", ".join(sorted(scopes)),
+                                 "scopes": sorted(
+                                     agent.tokens.scopes_for(device_id))})
+                return None
+            return device_id
 
         # -- routes --------------------------------------------------------
         def do_GET(self):
@@ -811,44 +1211,131 @@ def make_handler(agent: Agent):
             qs = parse_qs(parsed.query)
             if parsed.path == "/health":
                 return self._send(200, {"ok": True, "service": "machi-agent"})
-            if not self._require_auth():
-                return
             if parsed.path == "/status":
+                if not self._require_auth({"status", "control"}):
+                    return
                 return self._send(200, {"ok": True,
                                         "system": system_info(agent.home),
                                         "mock": agent.mock})
+            if parsed.path == "/screen":
+                device_id = self._require_auth({"screen", "control"})
+                if not device_id:
+                    return
+                result = agent.execute("screen la enna irukku",
+                                       device_id=device_id)
+                return self._send(200, result)
             if parsed.path == "/clipboard":
+                if not self._require_auth({"clipboard"}):
+                    return
                 return self._send(200, {"ok": True,
                                         "text": agent.clipboard.get()})
             if parsed.path == "/files/search":
+                if not self._require_auth({"files", "control"}):
+                    return
                 q = (qs.get("q") or [""])[0]
                 limit = int((qs.get("limit") or ["20"])[0] or 20)
                 return self._send(200, {"ok": True, "query": q,
                                         "results": agent.search_files(q, limit)})
+            if parsed.path == "/devices":
+                device_id = self._require_auth()
+                if not device_id:
+                    return
+                if "admin" in agent.tokens.scopes_for(device_id):
+                    devices = agent.tokens.list_devices()
+                else:  # non-admin devices only ever see themselves
+                    devices = [agent.tokens.record(device_id)]
+                return self._send(200, {"ok": True, "devices": devices})
+            if parsed.path == "/audit":
+                device_id = self._require_auth()
+                if not device_id:
+                    return
+                limit = int((qs.get("limit") or ["100"])[0] or 100)
+                if "admin" in agent.tokens.scopes_for(device_id):
+                    entries = agent.audit.entries(limit)
+                else:
+                    entries = agent.audit.entries(limit,
+                                                  device_id=device_id)
+                return self._send(200, {"ok": True, "audit": entries})
             return self._send(404, {"ok": False, "error": "not found"})
 
         def do_POST(self):
             parsed = urlparse(self.path)
             data = self._body()
             if parsed.path == "/pair":
-                result = agent.pair(str(data.get("code", "")),
-                                    str(data.get("device_name", "")))
+                result = agent.pair(
+                    str(data.get("code", "")),
+                    # Android sends "device"; accept both spellings.
+                    str(data.get("device_name") or data.get("device") or ""),
+                    scopes=data.get("scopes"))
                 return self._send(200 if result["ok"] else 401, result)
-            if not self._require_auth():
+            device_id = self._require_auth()
+            if not device_id:
                 return
+            if parsed.path == "/pairing-code":
+                # Admin device mints a fresh code for another device.
+                if not self._require_auth({"admin"}):
+                    return
+                info = agent.pairing_info(
+                    str(data.get("ip") or "") or None)
+                agent.audit.log("pairing_code_minted", device_id=device_id)
+                return self._send(201, {"ok": True, **info})
             if parsed.path == "/command":
-                result = agent.execute(str(data.get("text", "")),
-                                       confirm=bool(data.get("confirm")))
+                text = str(data.get("text", ""))
+                intent = parse_command(text)["intent"]
+                needed = INTENT_SCOPES.get(intent, {"control"})
+                if not self._require_auth(needed):
+                    return
+                result = agent.execute(text,
+                                       confirm=bool(data.get("confirm")),
+                                       device_id=device_id)
                 return self._send(200, result)
+            if parsed.path in ("/ui/click", "/ui/type", "/ui/scroll"):
+                if not self._require_auth({"control"}):
+                    return
+                action = parsed.path.rsplit("/", 1)[-1]
+                return self._send(200, agent.ui_action(
+                    action,
+                    target=str(data.get("target") or "").strip() or None,
+                    text=str(data.get("text", "")),
+                    direction=str(data.get("direction", "down")),
+                    device_id=device_id))
             if parsed.path == "/clipboard":
+                if not self._require_auth({"clipboard"}):
+                    return
                 agent.clipboard.set(str(data.get("text", "")))
+                agent.audit.log("clipboard_set", device_id=device_id,
+                                chars=len(str(data.get("text", ""))))
                 return self._send(200, {"ok": True})
             if parsed.path == "/files/search":
+                if not self._require_auth({"files", "control"}):
+                    return
                 q = str(data.get("q", ""))
                 return self._send(200, {"ok": True, "query": q,
                                         "results": agent.search_files(
                                             q, int(data.get("limit", 20)))})
+            m = re.match(r"^/devices/([A-Za-z0-9]+)/(revoke|scopes)$",
+                         parsed.path)
+            if m:
+                target_id = device_id if m.group(1) == "me" else m.group(1)
+                if m.group(2) == "revoke":
+                    result = agent.revoke_device(device_id, target_id)
+                else:
+                    result = agent.set_device_scopes(
+                        device_id, target_id, data.get("scopes"))
+                return self._send(result.pop("status", 200), result)
             return self._send(404, {"ok": False, "error": "not found"})
+
+        def do_DELETE(self):
+            parsed = urlparse(self.path)
+            m = re.match(r"^/devices/([A-Za-z0-9]+)$", parsed.path)
+            if not m:
+                return self._send(404, {"ok": False, "error": "not found"})
+            device_id = self._require_auth()
+            if not device_id:
+                return
+            target_id = device_id if m.group(1) == "me" else m.group(1)
+            result = agent.revoke_device(device_id, target_id)
+            return self._send(result.pop("status", 200), result)
 
     return Handler
 
@@ -861,16 +1348,24 @@ def default_token_path() -> Path:
 
 
 def serve(host: str = "0.0.0.0", port: int = DEFAULT_PORT,
-          mock: bool = False) -> ThreadingHTTPServer:
+          mock: bool = False, advertise_ip: str | None = None,
+          show_qr: bool = True) -> ThreadingHTTPServer:
     agent = Agent(mock=mock, token_path=default_token_path())
     server = ThreadingHTTPServer((host, port), make_handler(agent))
-    code = agent.new_pairing_code()
+    info = agent.pairing_info(advertise_ip)
+    uia_ok, uia_how = (agent.uia.available() if agent.uia
+                       else (False, "machi_uia.py missing"))
     print("=" * 56)
     print("  MACHI AI Windows agent")
     print(f"  Listening on http://{host}:{port}  (mock={agent.mock})")
-    print(f"  Pairing code (10 min, single use):  {code}")
-    print("  On the phone: POST /pair {\"code\": \"......\", "
-          "\"device_name\": \"my phone\"}")
+    print(f"  Screen control (UIA): {'ready (' + uia_how + ')' if uia_ok else 'OFF — pip install pywinauto (Windows)'}")
+    print(f"  Pairing code ({PAIRING_TTL_SECONDS}s, single use):  "
+          f"{info['code']}")
+    print(f"  PC IP: {info['ip']}   port: {port}")
+    print(f"  QR payload: {info['payload']}")
+    if show_qr:
+        print_pairing_qr(info["payload"])
+    print("  Phone la QR scan pannu, illa IP + code manual-a podu.")
     print("  Keep this window open. Ctrl+C stops the agent.")
     print("=" * 56, flush=True)
     server.agent = agent  # type: ignore[attr-defined]
@@ -885,8 +1380,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--mock", action="store_true",
                     help="record open/close actions instead of doing them")
+    ap.add_argument("--ip", default=None,
+                    help="LAN IP to advertise in the QR pairing payload "
+                         "(default: auto-detected)")
+    ap.add_argument("--no-qr", action="store_true",
+                    help="print the pairing payload without the QR code")
     args = ap.parse_args(argv)
-    server = serve(args.host, args.port, mock=args.mock)
+    server = serve(args.host, args.port, mock=args.mock,
+                   advertise_ip=args.ip, show_qr=not args.no_qr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

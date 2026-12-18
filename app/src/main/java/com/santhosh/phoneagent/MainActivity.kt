@@ -70,7 +70,7 @@ class MainActivity : Activity() {
             appendLine("${if (acc) "✓" else "✕"} 2. Accessibility (tap/type control)")
             appendLine("State: ${MachiStatus.state}  Last: ${MachiStatus.lastCommand}")
             appendLine()
-            append("Start MACHI, apram Hey Machi sollu.")
+            append("Health: "+HealthCheck.items(this@MainActivity).count{it.ok}+"/"+HealthCheck.items(this@MainActivity).size+" ok. Start MACHI, apram Hey Machi sollu.")
         }
     }
 
@@ -138,6 +138,31 @@ class MainActivity : Activity() {
             runOnUiThread{Toast.makeText(this,r,Toast.LENGTH_LONG).show();voice.speak(r);refreshStatus()}}.start()})
         root.addView(bigButton("Phone server start (laptop→phone)"){
             Toast.makeText(this,DeviceLink.startPhoneServer(this,engine)+" Token: "+DeviceLink.phoneToken(this),Toast.LENGTH_LONG).show()})
+        root.addView(bigButton("🩺 Health check (ColorOS)") {
+            val msg = HealthCheck.summary(this) + "\n" + HealthCheck.lastExitReason(this)
+            logView.text = msg; voice.speak(HealthCheck.summary(this))
+            android.app.AlertDialog.Builder(this).setTitle("MACHI Health")
+                .setMessage(HealthCheck.items(this).joinToString("\n") {
+                    (if (it.ok) "✓ " else "✕ ") + it.label + if (it.ok) "" else "\n   " + it.fix })
+                .setPositiveButton("Battery settings") { _, _ -> HealthCheck.openBatterySettings(this) }
+                .setNegativeButton("App settings") { _, _ -> HealthCheck.openAppSettings(this) }
+                .setNeutralButton("OK", null).show()
+        })
+        root.addView(bigButton("🔒 Privacy dashboard") {
+            val events = PrivacyLog.events(this)
+            android.app.AlertDialog.Builder(this).setTitle("Privacy — veliya ponadhu")
+                .setMessage(if (events.isEmpty()) "Onnum veliya pogala machi. Local commands phone laye."
+                    else events.takeLast(20).joinToString("\n"))
+                .setPositiveButton("OK", null)
+                .setNegativeButton("Log clear pannu") { _, _ -> PrivacyLog.clear(this) }
+                .show()
+        })
+        val qrInput = EditText(this).apply { hint = "QR payload paste pannu: machi://pair?ip=..&code=.."; setTextColor(Color.WHITE) }
+        root.addView(qrInput)
+        root.addView(bigButton("QR payload la pair pannu") {
+            Thread { val r = DeviceLink.pairFromQr(this, qrInput.text.toString())
+                runOnUiThread { Toast.makeText(this, r, Toast.LENGTH_LONG).show(); voice.speak(r); refreshStatus() } }.start()
+        })
         root.addView(bigButton("☀️ Morning briefing sollu"){Thread{val b=Briefing.briefing(this);runOnUiThread{voice.speak(b);logView.text=b}}.start()})
         root.addView(bigButton("🔔 Notification access kodu"){
             startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))})
