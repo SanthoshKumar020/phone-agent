@@ -9,7 +9,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.view.Gravity
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -127,6 +129,79 @@ class MainActivity : Activity() {
             }, 900)
         })
         root.addView(bigButton("⏹ Stop MACHI") { engine.stop(); stopService(Intent(this,MachiService::class.java)) })
+
+        // Type-and-tap testing: same intent pipeline as voice.
+        val typeLabel = TextView(this).apply {
+            text = "\n⌨️ Type panni test pannu (voice illama)"
+            textSize = 16f
+            setTextColor(Color.parseColor("#9ADFFF"))
+        }
+        root.addView(typeLabel)
+        val commandInput = EditText(this).apply {
+            hint = "Command type pannu: YouTube open pannu"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#7A8AA6"))
+            textSize = 16f
+            setPadding(24, 28, 24, 28)
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        root.addView(commandInput)
+        fun runTyped(cmd: String) {
+            val c = cmd.trim()
+            if (c.isEmpty()) {
+                Toast.makeText(this, "Command type pannu machi", Toast.LENGTH_SHORT).show()
+                return
+            }
+            Toast.makeText(this, "▶ $c", Toast.LENGTH_SHORT).show()
+            if (c.equals("stop", true) || c.contains("vendam", true)) engine.stop()
+            engine.handleUtterance(c)
+            refreshStatus()
+        }
+        commandInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                runTyped(commandInput.text.toString()); commandInput.text.clear(); true
+            } else false
+        }
+        root.addView(bigButton("▶ Command anupu") {
+            runTyped(commandInput.text.toString()); commandInput.text.clear()
+        })
+        val chips = listOf(
+            "▶ YouTube" to "YouTube open pannu",
+            "⬇ Scroll" to "Scroll pannu",
+            "⏹ Stop" to "machi stop",
+            "☀️ Briefing" to "good morning briefing sollu",
+            "🔋 Battery" to "Battery evlo irukku",
+            "🔦 Torch" to "Torch on pannu",
+            "◀ Back" to "Back po",
+            "🏠 Home" to "Home po",
+            "📰 News" to "News sollu",
+            "🌦 Weather" to "Weather epdi irukku",
+            "👀 Screen" to "Screen la enna irukku",
+            "💬 WhatsApp" to "WhatsApp open pannu"
+        )
+        var chipRow: LinearLayout? = null
+        chips.forEachIndexed { i, (label, cmd) ->
+            if (i % 3 == 0) {
+                chipRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = 14 }
+                }
+                root.addView(chipRow)
+            }
+            chipRow!!.addView(Button(this).apply {
+                text = label
+                textSize = 13f
+                setPadding(8, 18, 8, 18)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { marginEnd = 10 }
+                setOnClickListener { runTyped(cmd) }
+            })
+        }
 
 
         // Phase 6-9: laptop pairing, briefing, memory, notifications
