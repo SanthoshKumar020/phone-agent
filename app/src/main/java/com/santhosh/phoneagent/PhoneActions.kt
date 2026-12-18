@@ -1,0 +1,70 @@
+package com.santhosh.phoneagent
+import android.app.*
+import android.content.*
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.*
+import android.provider.*
+import android.view.KeyEvent
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.*
+/** Phase 5+9: native API phone actions + briefing data. */
+object PhoneActions{
+ fun call(c:Context,name:String):Boolean{ // dialer only, user presses call (confirm in engine)
+   val i=Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+   // name search via contacts intent if not a number
+   if(name.any{it.isLetter()}){i.data=Uri.parse("tel:"); }
+   else i.data=Uri.parse("tel:"+name.filter{it.isDigit()||it=='+'})
+   return try{c.startActivity(i);true}catch(_:Exception){false}}
+ fun openWebsite(c:Context,url:String):Boolean=try{
+   c.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));true}catch(_:Exception){false}
+ fun webSearch(c:Context,q:String):Boolean=openWebsite(c,"https://www.google.com/search?q="+Uri.encode(q))
+ fun settings(c:Context,page:String){val a=when(page){"wifi"->Settings.ACTION_WIFI_SETTINGS
+   "bluetooth"->Settings.ACTION_BLUETOOTH_SETTINGS;"battery"->Settings.ACTION_BATTERY_SAVER_SETTINGS
+   "display"->Settings.ACTION_DISPLAY_SETTINGS;"sound"->Settings.ACTION_SOUND_SETTINGS
+   "accessibility"->Settings.ACTION_ACCESSIBILITY_SETTINGS;else->Settings.ACTION_SETTINGS}
+   try{c.startActivity(Intent(a).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}catch(_:Exception){}}
+ fun share(c:Context,text:String){val i=Intent(Intent.ACTION_SEND).setType("text/plain")
+   .putExtra(Intent.EXTRA_TEXT,text).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+   try{c.startActivity(Intent.createChooser(i,"Share pannu machi").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}catch(_:Exception){}}
+ fun timer(c:Context,minutes:Long){val i=Intent(AlarmClock.ACTION_SET_TIMER)
+   .putExtra(AlarmClock.EXTRA_LENGTH,(minutes*60).toInt()).putExtra(AlarmClock.EXTRA_MESSAGE,"MACHI timer")
+   .putExtra(AlarmClock.EXTRA_SKIP_UI,false).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+   try{c.startActivity(i)}catch(_:Exception){}}
+ fun media(c:Context,action:String){val am=c.getSystemService(AudioManager::class.java)
+   when(action){"volume_up"->am.adjustVolume(AudioManager.ADJUST_RAISE,AudioManager.FLAG_SHOW_UI)
+     "volume_down"->am.adjustVolume(AudioManager.ADJUST_LOWER,AudioManager.FLAG_SHOW_UI)
+     else->{val code=when(action){"next"->KeyEvent.KEYCODE_MEDIA_NEXT;"previous"->KeyEvent.KEYCODE_MEDIA_PREVIOUS
+       "play"->KeyEvent.KEYCODE_MEDIA_PLAY;else->KeyEvent.KEYCODE_MEDIA_PAUSE}
+       am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,code))
+       am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP,code))}}}
+ private var torchOn=false
+ fun flashlight(c:Context,on:Boolean):Boolean=try{val cm=c.getSystemService(CameraManager::class.java)
+   val id=cm.cameraIdList.firstOrNull()?:return false;cm.setTorchMode(id,on);torchOn=on;true}catch(_:Exception){false}
+ fun status(c:Context):String{val bm=c.getSystemService(BatteryManager::class.java)
+   val pct=bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
+   val st=StatFs(Environment.getDataDirectory().path);val freeGb=st.availableBytes/1_000_000_000
+   val now=SimpleDateFormat("EEEE, d MMM, h:mm a",Locale.ENGLISH).format(Date())
+   return "Ippo $now. Battery $pct percent. Storage free $freeGb GB."}
+ fun scheduleReminder(c:Context,r:MemoryManager.Reminder){
+   val am=c.getSystemService(AlarmManager::class.java)
+   val pi=PendingIntent.getBroadcast(c,r.id.toInt(),
+     Intent(c,ReminderReceiver::class.java).putExtra("text",r.text).putExtra("id",r.id),
+     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+   try{ // inexact is fine + no exact-alarm permission needed
+     am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,r.at,pi)
+   }catch(_:Exception){try{am.set(AlarmManager.RTC_WAKEUP,r.at,pi)}catch(_:Exception){}}}
+}
+class ReminderReceiver:BroadcastReceiver(){
+ override fun onReceive(c:Context,i:Intent){val text=i.getStringExtra("text")?:"Reminder"
+   MemoryManager.removeReminder(c,i.getLongExtra("id",0))
+   val nm=c.getSystemService(NotificationManager::class.java)
+   nm.createNotificationChannel(NotificationChannel("machi_remind","MACHI Reminders",NotificationManager.IMPORTANCE_HIGH))
+   val open=PendingIntent.getActivity(c,7,Intent(c,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
+   nm.notify((System.currentTimeMillis()%100000).toInt(),
+     Notification.Builder(c,"machi_remind").setContentTitle("MACHI Reminder")
+     .setContentText(text).setSmallIcon(android.R.drawable.ic_dialog_info)
+     .setContentIntent(open).setAutoCancel(true).build())
+   LogBus.log("Reminder: $text")}}

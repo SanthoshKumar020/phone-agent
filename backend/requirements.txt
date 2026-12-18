@@ -1,0 +1,2 @@
+# MACHI backend runs on the Python standard library alone (http.server + sqlite3).
+# No packages required. FastAPI is optional and not used by default.

@@ -50,3 +50,10 @@ Or open the folder in Android Studio and press Run.
   block accessibility control — that is by design, do those yourself.
 # MACHI AI
 Hey Machi wake word, dark UI, foreground service. Phase1-3. See AUDIT.md. Porcupine: console.picovoice.ai train Hey Machi, download .ppn, add key in settings (never commit).
+
+## MACHI AI Phases 4-10 (v3.0)
+See REPORT-PHASES-4-10.md. Brain/Tanglish multi-step, briefing/weather/news,
+memory/reminders, laptop pairing (windows-agent/, port 8765), phone server
+(port 8766), backend/ device registry. Commands: "good morning briefing sollu",
+"laptop la Chrome open pannu", "remind me in 10 minutes to study",
+"remember that I prefer Tamil", "weather epdi", "news sollu".

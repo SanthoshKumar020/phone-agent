@@ -1,0 +1,3 @@
+# MACHI Windows agent runs on the Python standard library alone.
+# Optional, only for richer CPU/RAM/battery readings:
+# psutil>=5.9

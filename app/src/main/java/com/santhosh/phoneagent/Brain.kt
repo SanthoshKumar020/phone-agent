@@ -1,0 +1,15 @@
+package com.santhosh.phoneagent
+/** Phase 4 AI brain: hybrid local intent + optional LLM, tool registry, clarification. */
+object Brain{
+ val tools=listOf("open_app","whatsapp","zomato","chatgpt","call","reminder","timer","web_search",
+  "open_website","briefing","weather","news","phone_status","notifications","memory",
+  "laptop","media","flashlight","settings","share","tap","type","scroll","back","home","read_screen")
+ fun describe(cmd:AgentCommand):String=cmd.javaClass.simpleName
+ /** Returns clarification question if entities missing, else null. */
+ fun clarification(cmd:AgentCommand):String?=when(cmd){
+   is AgentCommand.WhatsAppMessage->if(cmd.contact.isBlank())"Yaaru ku message anupanum machi?" else null
+   is AgentCommand.CallContact->if(cmd.name.isBlank())"Yaaru ku call pannanum machi?" else null
+   is AgentCommand.Reminder->if(cmd.text.isBlank())"Enna remind pannanum machi?" else null
+   is AgentCommand.LaptopCommand->if(cmd.command.isBlank())"Laptop la enna pannanum machi?" else null
+   else->null}
+}

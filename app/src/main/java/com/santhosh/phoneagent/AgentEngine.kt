@@ -44,7 +44,9 @@ class AgentEngine(
                     LlmParser.parse(ctx, utterance)?.let { cmd = it }
                 }
                 LogBus.log("Command: $cmd")
+                Brain.clarification(cmd)?.let{voice.speak(it);MemoryManager.history(ctx,utterance,it);return@execute}
                 execute(cmd)
+                MemoryManager.history(ctx,utterance,Brain.describe(cmd))
             } catch (e: Exception) {
                 LogBus.log("Engine error: ${e.message}")
                 voice.speak("Sorry machi, error aachu. Marupadiyum try pannu")
@@ -155,6 +157,38 @@ class AgentEngine(
             is AgentCommand.WhatsAppMessage -> whatsApp(cmd.contact, cmd.message)
             is AgentCommand.ZomatoOrder -> zomato(cmd.dish)
             is AgentCommand.ChatGptAsk -> chatGpt(cmd.question)
+
+            is AgentCommand.Multi -> cmd.parts.forEach{ if(!cancelled){execute(it);sleep(1200)} }
+            is AgentCommand.CallContact -> {
+                if(confirm("${cmd.name} ku call pannava machi?")){PhoneActions.call(ctx,cmd.name);voice.speak("Dialer open panniten, call button neeye press pannu")}
+                else voice.speak("Seri machi, call pannala")}
+            is AgentCommand.Reminder -> {val at=System.currentTimeMillis()+cmd.minutesFromNow*60000
+                val r=MemoryManager.addReminder(ctx,cmd.text,at);PhoneActions.scheduleReminder(ctx,r)
+                voice.speak("Reminder set machi: ${cmd.text}, ${cmd.minutesFromNow} nimisham la")}
+            is AgentCommand.Timer -> {PhoneActions.timer(ctx,cmd.minutes);voice.speak("${cmd.minutes} nimisham timer set machi")}
+            is AgentCommand.OpenWebsite -> {PhoneActions.openWebsite(ctx,cmd.url);voice.speak("Website open pandren")}
+            is AgentCommand.WebSearch -> {PhoneActions.webSearch(ctx,cmd.query);voice.speak("${cmd.query} search pandren")}
+            is AgentCommand.Briefing -> voice.speak(Briefing.briefing(ctx))
+            is AgentCommand.Weather -> voice.speak(Briefing.weather(MemoryManager.pref(ctx,"city","Chennai")))
+            is AgentCommand.News -> voice.speak(Briefing.news())
+            is AgentCommand.PhoneStatus -> voice.speak(PhoneActions.status(ctx)+". "+DeviceLink.laptopStatus(ctx))
+            is AgentCommand.ReadNotifications -> {val n=NotificationStore.recent(5)
+                voice.speak(if(n.isEmpty())"Notification onnum illa machi, illa permission kudukaala" else n.joinToString(". "))}
+            is AgentCommand.MemorySave -> voice.speak(if(MemoryManager.remember(ctx,cmd.text))"Nyabagam vechiten machi" else "Adhu sensitive machi, save panna maaten")
+            is AgentCommand.MemoryRecall -> {val f=MemoryManager.facts(ctx);val last=MemoryManager.lastHistory(ctx)
+                voice.speak(buildString{if(f.isNotEmpty())append("Nyabagam irukku: "+f.takeLast(5).joinToString(", ")+". ")
+                  if(last.isNotBlank())append("Last time ketadhu: $last. ")
+                  if(f.isEmpty()&&last.isBlank())append("Onnum save pannala machi")})}
+            is AgentCommand.MemoryForget -> {val n=MemoryManager.forget(ctx,cmd.query);voice.speak("$n memory delete panniten machi")}
+            is AgentCommand.LaptopCommand -> {
+                val risky=listOf("delete","remove","close","shutdown","restart","install","move","rename").any{cmd.command.lowercase().contains(it)}
+                if(risky&&!confirm("Laptop la '${cmd.command}' pannava machi? Confirm pannu"))
+                    voice.speak("Seri machi, laptop la pannala")
+                else voice.speak(DeviceLink.sendToLaptop(ctx,cmd.command,confirmed=risky))}
+            is AgentCommand.MediaControl -> {PhoneActions.media(ctx,cmd.action);voice.speak("Seri machi")}
+            is AgentCommand.Flashlight -> voice.speak(if(PhoneActions.flashlight(ctx,cmd.on))"Torch ${if(cmd.on)"on" else "off"} machi" else "Torch work aagala machi")
+            is AgentCommand.OpenSettings -> {PhoneActions.settings(ctx,cmd.page);voice.speak("Settings open pandren")}
+            is AgentCommand.ShareText -> {if(confirm("Share pannava machi?"))PhoneActions.share(ctx,cmd.text)}
             is AgentCommand.Unknown -> {
                 voice.speak("Puriyala machi. WhatsApp message, Zomato order, ChatGPT kelvi, illa app open nu sollu")
             }

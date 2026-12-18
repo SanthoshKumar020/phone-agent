@@ -126,6 +126,30 @@ class MainActivity : Activity() {
         })
         root.addView(bigButton("⏹ Stop MACHI") { engine.stop(); stopService(Intent(this,MachiService::class.java)) })
 
+
+        // Phase 6-9: laptop pairing, briefing, memory, notifications
+        val laptopLabel=TextView(this).apply{text="\n💻 Laptop pairing (same WiFi, Windows agent run pannu)";setTextColor(Color.parseColor("#9ADFFF"))}
+        root.addView(laptopLabel)
+        val ipInput=EditText(this).apply{hint="Laptop IP (eg 192.168.1.10)";setText(DeviceLink.laptopIp(this@MainActivity));setTextColor(Color.WHITE)}
+        root.addView(ipInput)
+        val codeInput=EditText(this).apply{hint="Pairing code (agent screen la irukkum)";setTextColor(Color.WHITE)}
+        root.addView(codeInput)
+        root.addView(bigButton("Laptop pair pannu"){Thread{val r=DeviceLink.pair(this,ipInput.text.toString(),codeInput.text.toString())
+            runOnUiThread{Toast.makeText(this,r,Toast.LENGTH_LONG).show();voice.speak(r);refreshStatus()}}.start()})
+        root.addView(bigButton("Phone server start (laptop→phone)"){
+            Toast.makeText(this,DeviceLink.startPhoneServer(this,engine)+" Token: "+DeviceLink.phoneToken(this),Toast.LENGTH_LONG).show()})
+        root.addView(bigButton("☀️ Morning briefing sollu"){Thread{val b=Briefing.briefing(this);runOnUiThread{voice.speak(b);logView.text=b}}.start()})
+        root.addView(bigButton("🔔 Notification access kodu"){
+            startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))})
+        root.addView(bigButton("🧠 Memory paaru / delete"){
+            val facts=MemoryManager.facts(this);val rems=MemoryManager.reminders(this)
+            android.app.AlertDialog.Builder(this).setTitle("MACHI Memory")
+             .setMessage("Facts:\n"+(if(facts.isEmpty())"illa" else facts.joinToString("\n"))+
+               "\n\nReminders:\n"+(if(rems.isEmpty())"illa" else rems.joinToString("\n"){it.text}))
+             .setPositiveButton("OK",null)
+             .setNegativeButton("Ellame delete"){_,_->MemoryManager.clearAll(this);Toast.makeText(this,"Memory delete aachu",Toast.LENGTH_SHORT).show()}
+             .show()})
+
         val help = TextView(this).apply {
             textSize = 15f
             setPadding(0, 36, 0, 0)
@@ -138,6 +162,12 @@ class MainActivity : Activity() {
                 • "YouTube open pannu"
                 • "Scroll pannu" / "Back po" / "Home po"
                 • "Screen la enna irukku"
+                • "Hey Machi, good morning briefing sollu"
+                • "Remind me in 10 minutes to study Python"
+                • "Laptop la Chrome open pannu"
+                • "Weather epdi irukku" / "News sollu"
+                • "Remember that I prefer Tamil"
+                • "Battery evlo irukku" / "Torch on pannu"
 
                 Safety: message anupa / order panna munnadi confirm kekum.
                 Payment, OTP, password eppovum neeye dhaan.

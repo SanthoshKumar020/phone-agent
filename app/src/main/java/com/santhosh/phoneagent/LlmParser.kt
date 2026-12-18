@@ -75,6 +75,10 @@ object LlmParser {
                 "back" -> AgentCommand.Back
                 "home" -> AgentCommand.Home
                 "read_screen" -> AgentCommand.ReadScreen
+                "laptop" -> AgentCommand.LaptopCommand(j.optString("command"))
+                "reminder" -> AgentCommand.Reminder(j.optString("text"),j.optLong("minutes",60))
+                "search" -> AgentCommand.WebSearch(j.optString("query"))
+                "briefing" -> AgentCommand.Briefing
                 else -> null
             }
         } catch (e: Exception) {
