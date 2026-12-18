@@ -543,6 +543,7 @@ class AgentEngine(
                 }
             }
             is AgentCommand.WhatsAppMessage -> whatsApp(cmd.contact, cmd.message)
+            is AgentCommand.YouTubePlay -> youTubePlay(cmd.query, cmd.recent, cmd.channel)
             is AgentCommand.ZomatoOrder -> zomato(cmd.dish)
             is AgentCommand.ChatGptAsk -> chatGpt(cmd.question)
 
@@ -738,6 +739,14 @@ class AgentEngine(
     }
 
     // ---------------------------------------------------------------- WhatsApp
+    // Field hints are strict: the contact goes only into a search
+    // field, the message only into the chat message box. A hinted
+    // type must fail rather than fall back to whatever field is
+    // focused — that fallback typed "hi nu" into WhatsApp search
+    // when the chat had not opened yet.
+    private val whatsAppSearchHints = listOf("search")
+    private val whatsAppMessageHints = listOf("message", "entry")
+
     private fun whatsApp(spokenContact: String, message: String) {
         val s = svc() ?: return
         val resolved = resolveContact(spokenContact) ?: return
@@ -755,51 +764,178 @@ class AgentEngine(
             3000
         ) { alive() }
         checkAlive()
-        // Dismiss common popups.
-        s.clickAnyOf(listOf("Not now", "Later", "Skip", "Continue"))
-        // Open search (icon description varies by version/language).
-        val searched = clickAnyOfWhenReady(
-            s, listOf("Search", "Search\u2026", "Ask Meta AI or Search"), 2000
-        )
-        if (searched) {
-            s.waitForEditable("search", 2000) { alive() }
-            checkAlive()
-        }
-        if (!s.typeIntoField(contact, "search")) {
-            // Maybe already in a chat list without search field; try tapping contact directly.
-            if (!s.clickText(contact)) {
-                voice.speak("$contact kandupidikka mudiyala machi")
-                return
-            }
-        } else {
-            // Wait for the contact row itself, then tap immediately.
-            if (!waitForText(contact, 6000) || !s.clickText(contact)) {
-                voice.speak("$contact list la illa machi, peru correct-a sollu")
-                return
-            }
-        }
-        // Type as soon as the message box exists.
-        s.waitForEditable("message", 2500) { alive() }
+        // Dismiss common popups (exact labels only, never a chat row
+        // or message snippet that merely contains the word).
+        s.clickExactAnyOf(listOf("Not now", "Later", "Skip", "Continue"))
         checkAlive()
-        val typed = s.typeIntoField(message, "message") || s.typeIntoField(message)
-        if (!typed) {
+
+        if (!openWhatsAppChat(s, contact)) return
+        checkAlive()
+
+        // Chat must actually be open: a strict message box has to
+        // exist before the message is typed anywhere. If we are
+        // still on search / chat list, stop — never type the
+        // message into the search field.
+        if (!s.waitForEditableStrict(whatsAppMessageHints, 3000) { alive() }) {
+            voice.speak("$contact chat open aagala machi, message type pannala")
+            return
+        }
+        checkAlive()
+        if (!s.typeIntoFieldStrict(message, whatsAppMessageHints)) {
             voice.speak("Message box illa machi")
             return
         }
         pushUndo("WhatsApp draft") {
-            AgentAccessibilityService.instance?.typeIntoField("", "message") == true
+            AgentAccessibilityService.instance
+                ?.typeIntoFieldStrict("", whatsAppMessageHints) == true
         }
         if (!confirm("$contact ku '$message' anupava machi? Aama illa nu sollu, illa button press pannu")) {
             voice.speak("Seri machi, anupala. Message box la irukku, neeye paathu anupu")
             return
         }
         checkAlive()
-        val sent = clickAnyOfWhenReady(s, listOf("Send", "Send message"), 1500)
+        // Exact Send button only — a message bubble containing the
+        // word "send" must never be tapped as the send action.
+        val sent = s.waitForExactText("Send", 1500) { alive() } &&
+            s.clickExactAnyOf(listOf("Send", "Send message"))
         if (sent) {
             PrivacyLog.record(ctx, "whatsapp_send", "WhatsApp")
             pushUndo("WhatsApp message to $contact") { false } // cannot unsend
         }
         voice.speak(if (sent) "Anupitachu machi" else "Send button theriyala machi, neeye press pannu")
+    }
+
+    /**
+     * Open [contact]'s chat: search the contact name only, then tap
+     * the exact-title chat row. Returns false (after speaking) if
+     * the chat could not be opened; the caller must not type the
+     * message in that case.
+     */
+    private fun openWhatsAppChat(
+        s: AgentAccessibilityService,
+        contact: String
+    ): Boolean {
+        // Already inside this chat (title + message box visible)?
+        if (s.hasEditableStrict(whatsAppMessageHints) &&
+            s.isExactTextVisible(contact)
+        ) return true
+
+        // Open search (icon description varies by version/language).
+        val searchOpened = clickAnyOfWhenReady(
+            s, listOf("Search", "Search\u2026", "Ask Meta AI or Search"), 2000
+        )
+        checkAlive()
+        if (searchOpened) {
+            s.waitForEditableStrict(whatsAppSearchHints, 2000) { alive() }
+            checkAlive()
+        }
+        // Contact name into the search field only — strict, so it
+        // can never land in a chat message box instead.
+        if (!s.typeIntoFieldStrict(contact, whatsAppSearchHints)) {
+            // No search field: the chat row may already be visible
+            // in the list. Tap the exact title, nothing else.
+            if (s.clickExactText(contact)) return true
+            voice.speak("$contact kandupidikka mudiyala machi")
+            return false
+        }
+        // Wait for the exact chat-row title, then tap it. Search
+        // results also show message snippets containing the name;
+        // an exact tap never lands on a snippet or the wrong chat.
+        if (!s.waitForExactText(contact, 6000) { alive() } ||
+            !s.clickExactText(contact)
+        ) {
+            voice.speak("$contact list la illa machi, peru correct-a sollu")
+            return false
+        }
+        return true
+    }
+
+    // ----------------------------------------------------------------- YouTube
+    /**
+     * Open YouTube, search [query], and play a video. For a channel
+     * request the exact-title channel row is opened first and its
+     * Videos tab (uploads, newest first) gives the recent video;
+     * otherwise the first video result plays.
+     */
+    private fun youTubePlay(query: String, recent: Boolean, channel: Boolean) {
+        val s = svc() ?: return
+        voice.speak(
+            if (channel) "YouTube la $query channel theduren machi"
+            else "YouTube la $query theduren machi"
+        )
+        if (!AppLauncher.openApp(ctx, "YouTube")) {
+            voice.speak("YouTube open aagala machi"); return
+        }
+        waitForPackage("com.google.android.youtube", 10000)
+        s.waitForAnyText(
+            listOf("Not now", "Later", "Skip", "No thanks", "Search"),
+            3000
+        ) { alive() }
+        checkAlive()
+        s.clickExactAnyOf(listOf("Not now", "Later", "No thanks"))
+        checkAlive()
+
+        // Search: tap the Search entry, type the query into the
+        // strict search field only, submit with IME enter (or tap
+        // the exact suggestion if IME enter is unavailable).
+        if (!s.hasEditableStrict(listOf("search"))) {
+            clickAnyOfWhenReady(s, listOf("Search"), 2500)
+            checkAlive()
+            s.waitForEditableStrict(listOf("search"), 2500) { alive() }
+            checkAlive()
+        }
+        if (!s.typeIntoFieldStrict(query, listOf("search"))) {
+            voice.speak("YouTube search box illa machi")
+            return
+        }
+        checkAlive()
+        if (!s.imeEnterStrict(listOf("search"))) {
+            // Suggestion rows show the query text; exact tap submits.
+            s.waitForExactText(query, 2500) { alive() }
+            if (!s.clickExactText(query)) {
+                voice.speak("$query search submit panna mudiyala machi")
+                return
+            }
+        }
+        checkAlive()
+
+        if (channel) {
+            // Open the channel: exact-title row only, never a video
+            // snippet that merely contains the channel name.
+            if (!s.waitForExactText(query, 7000) { alive() } ||
+                !s.clickExactText(query)
+            ) {
+                voice.speak("$query channel kandupidikka mudiyala machi")
+                return
+            }
+            checkAlive()
+            // Videos tab = uploads newest first, so the first video
+            // there is the recent one.
+            if (s.waitForExactText("Videos", 3000) { alive() }) {
+                s.clickExactText("Videos")
+                checkAlive()
+                settle(1500)
+            }
+        } else {
+            // Let results render before picking the first video.
+            s.waitForAnyText(listOf("Filters", "All", "Videos"), 4000) { alive() }
+            checkAlive()
+            settle(1000)
+        }
+
+        val played = s.clickFirstVideo()
+        if (played != null) {
+            pushUndo("play YouTube video") {
+                AgentAccessibilityService.instance?.back() == true
+            }
+            PrivacyLog.record(ctx, "youtube_play", "YouTube")
+            voice.speak(
+                if (recent) "Recent video play panniten machi"
+                else "Video play panniten machi"
+            )
+        } else {
+            voice.speak("Video theriyala machi, screen paathu select pannu")
+        }
     }
 
     // ------------------------------------------------------------------ Zomato

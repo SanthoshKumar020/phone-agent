@@ -1,7 +1,7 @@
 package com.santhosh.phoneagent
 /** Phase 4 AI brain: hybrid local intent + optional LLM, tool registry, clarification. */
 object Brain{
- val tools=listOf("open_app","whatsapp","zomato","chatgpt","call","reminder","timer","web_search",
+ val tools=listOf("open_app","whatsapp","youtube","zomato","chatgpt","call","reminder","timer","web_search",
   "open_website","briefing","weather","news","phone_status","notifications","memory",
   "laptop","media","flashlight","settings","share","tap","type","scroll","back","home","read_screen")
  fun describe(cmd:AgentCommand):String=cmd.javaClass.simpleName
@@ -11,5 +11,6 @@ object Brain{
    is AgentCommand.CallContact->if(cmd.name.isBlank())"Yaaru ku call pannanum machi?" else null
    is AgentCommand.Reminder->if(cmd.text.isBlank())"Enna remind pannanum machi?" else null
    is AgentCommand.LaptopCommand->if(cmd.command.isBlank())"Laptop la enna pannanum machi?" else null
+   is AgentCommand.YouTubePlay->if(cmd.query.isBlank())"YouTube la enna play pannanum machi?" else null
    else->null}
 }

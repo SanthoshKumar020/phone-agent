@@ -53,6 +53,66 @@ fun main() {
         AgentCommand.WhatsAppMessage("Arun", "hi"))
     rcheck("whatsapp-open-is-app", parse("whatsapp open pannu") ==
         AgentCommand.OpenApp("WhatsApp"))
+    // Screenshot bug: "hi nu" was searched in WhatsApp instead of
+    // opening the SanRemes chat and typing "hi" in the message box.
+    // Contact and message must extract cleanly in every phrasing.
+    for ((utterance, expected) in listOf(
+        "WhatsApp la SanRemes ku hi nu message pannu" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "WhatsApp open pannu adhula SanRemes ku hi nu message pannu" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "WhatsApp open pannu SanRemes ku hi message anupu" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "open whatsapp and in that to SanRemes send hi message" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "open whatsapp and send hi to SanRemes" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "SanRemes ku WhatsApp la hi nu message pannu" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "WhatsApp la SanRemes hi nu message pannu" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "WhatsApp la SanRemes ku hi nu sollu" to
+            AgentCommand.WhatsAppMessage("SanRemes", "hi"),
+        "WhatsApp la Karthik Raja ku hi nu anupu" to
+            AgentCommand.WhatsAppMessage("Karthik Raja", "hi"),
+        "WhatsApp la Arun ku naalaiku meeting irukku nu message pannu" to
+            AgentCommand.WhatsAppMessage("Arun", "naalaiku meeting irukku"),
+        "WhatsApp la Arun ku message paathiya nu message pannu" to
+            AgentCommand.WhatsAppMessage("Arun", "message paathiya"),
+        "WhatsApp la Arun ku velai pannu nu sollu" to
+            AgentCommand.WhatsAppMessage("Arun", "velai pannu"),
+        "WhatsApp la Arun ku vendam nu message pannu" to
+            AgentCommand.WhatsAppMessage("Arun", "vendam"),
+        "WhatsApp la Arun ku stop nu message pannu" to
+            AgentCommand.WhatsAppMessage("Arun", "stop")
+    )) {
+        rcheck("whatsapp-variant[$utterance]", parse(utterance) == expected)
+    }
+    // YouTube channel/recent-video: "open panni" used to fall to
+    // Unknown ("Puriyala machi").
+    for ((utterance, expected) in listOf(
+        "YouTube open panni VJ Siddhu vlog channel la recent video play pannu" to
+            AgentCommand.YouTubePlay("VJ Siddhu vlog", recent = true, channel = true),
+        "YouTube la VJ Siddhu vlog channel oda latest video play pannu" to
+            AgentCommand.YouTubePlay("VJ Siddhu vlog", recent = true, channel = true),
+        "YouTube la VJ Siddhu vlog recent video podu" to
+            AgentCommand.YouTubePlay("VJ Siddhu vlog", recent = true, channel = true),
+        "VJ Siddhu vlog channel la pudhu video play pannu" to
+            AgentCommand.YouTubePlay("VJ Siddhu vlog", recent = true, channel = true),
+        "YouTube open pannu apram VJ Siddhu vlog channel la recent video play pannu" to
+            AgentCommand.Multi(listOf(
+                AgentCommand.OpenApp("youtube"),
+                AgentCommand.YouTubePlay("VJ Siddhu vlog", recent = true, channel = true)
+            )),
+        "YouTube la python tutorial video play pannu" to
+            AgentCommand.YouTubePlay("python tutorial", recent = false, channel = false),
+        "play lofi beats on youtube" to
+            AgentCommand.YouTubePlay("lofi beats", recent = false, channel = false)
+    )) {
+        rcheck("youtube-variant[$utterance]", parse(utterance) == expected)
+    }
+    rcheck("youtube-open-stays-app", parse("YouTube open pannu") ==
+        AgentCommand.OpenApp("youtube"))
     rcheck("zomato-dish", parse("Zomato la masala dosa order pannu") ==
         AgentCommand.ZomatoOrder("masala dosa"))
     rcheck("chatgpt-question", parse("ChatGPT la how to cook idly nu kelu") ==

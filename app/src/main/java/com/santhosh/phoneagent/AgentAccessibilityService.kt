@@ -635,6 +635,63 @@ class AgentAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /**
+     * Exact label/description match only — never a contains match.
+     * WhatsApp search results list message snippets under the chat
+     * title; a contains tap can hit a snippet (or the wrong chat),
+     * while the chat row title matches the contact name exactly.
+     * Among exact matches prefer a clickable node, then the largest
+     * (the row itself over a small badge with the same text).
+     */
+    fun findExactSnapshot(query: String): NodeSnapshot? {
+        val q = normalizeKey(query)
+        if (q.isEmpty()) return null
+        repeat(2) { attempt ->
+            snapshot()
+            val exact = (byLabel[q].orEmpty() + byDesc[q].orEmpty())
+                .filter { !it.password && !it.editable }.distinct()
+                .sortedWith(
+                    compareByDescending<NodeSnapshot> { it.clickable }
+                        .thenByDescending { it.area }
+                )
+            val hit = exact.firstOrNull { revalidate(it.node) }
+            if (hit != null) return hit
+            if (exact.isNotEmpty() && attempt == 0) {
+                synchronized(cacheLock) { noteDirtyLocked() }
+                rebuild()
+            } else {
+                return null
+            }
+        }
+        return null
+    }
+
+    fun isExactTextVisible(query: String): Boolean = findExactSnapshot(query) != null
+
+    fun waitForExactText(
+        text: String,
+        timeoutMs: Long = 8000,
+        shouldContinue: () -> Boolean = { true }
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue) {
+        findExactSnapshot(text) != null
+    }
+
+    fun clickExactText(query: String): Boolean {
+        val snap = findExactSnapshot(query) ?: run {
+            LogBus.log("Exact text not found on screen: $query")
+            return false
+        }
+        val ok = clickNodeInternal(snap.node, prevalidated = true)
+        LogBus.log("Tap exact '$query' -> $ok")
+        if (ok) markDirty()
+        return ok
+    }
+
+    fun clickExactAnyOf(queries: List<String>): Boolean {
+        for (q in queries) if (clickExactText(q)) return true
+        return false
+    }
+
     // ---------------------------------------------------------------- type
 
     /** First editable field on screen (optionally matching hint/description). */
@@ -742,6 +799,107 @@ class AgentAccessibilityService : AccessibilityService() {
         }
         // findEditable just revalidated this field; don't refresh again.
         return setTextInternal(field, text, prevalidated = true)
+    }
+
+    /**
+     * Editable field whose hint/label/description/resource-id matches
+     * one of [hints] — with NO fallback to "any editable field".
+     * The fallback in [findEditable] is what typed a WhatsApp message
+     * into the still-focused search box when the chat had not opened:
+     * a hinted type must fail rather than land in the wrong field.
+     */
+    fun findEditableStrict(hints: List<String>): AccessibilityNodeInfo? {
+        val wanted = hints.map { normalizeKey(it) }.filter { it.isNotEmpty() }
+        if (wanted.isEmpty()) return null
+        val matches = snapshot().filter { snap ->
+            snap.editable && !snap.password && wanted.any { hint ->
+                snap.normLabel.contains(hint) || snap.normDesc.contains(hint) ||
+                    snap.normResourceId.contains(hint) ||
+                    snap.node.hintText?.toString()
+                        ?.let { normalizeKey(it).contains(hint) } == true
+            }
+        }
+        // Focused first (the field the app just opened), then largest.
+        return matches.sortedWith(
+            compareByDescending<NodeSnapshot> { it.node.isFocused }
+                .thenByDescending { it.area }
+        ).firstOrNull { revalidate(it.node) }?.node
+    }
+
+    fun hasEditableStrict(hints: List<String>): Boolean =
+        findEditableStrict(hints) != null
+
+    fun waitForEditableStrict(
+        hints: List<String>,
+        timeoutMs: Long = 3000,
+        shouldContinue: () -> Boolean = { true }
+    ): Boolean = waitForPredicate(timeoutMs, shouldContinue) {
+        findEditableStrict(hints) != null
+    }
+
+    /** Type only into a [hints]-matching field; false if none exists. */
+    fun typeIntoFieldStrict(text: String, hints: List<String>): Boolean {
+        val field = findEditableStrict(hints) ?: run {
+            LogBus.log("No strict text field for hints: ${hints.joinToString()}")
+            return false
+        }
+        return setTextInternal(field, text, prevalidated = true)
+    }
+
+    /**
+     * IME enter/search action on a strict-hint field (API 30+), e.g.
+     * submitting a YouTube search without tapping a suggestion.
+     */
+    fun imeEnterStrict(hints: List<String>): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val field = findEditableStrict(hints) ?: return false
+        val ok = field.performAction(
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
+        )
+        LogBus.log("IME enter -> $ok")
+        if (ok) markDirty()
+        return ok
+    }
+
+    /**
+     * Tap the first video-like row on screen (YouTube channel Videos
+     * tab / search results): a wide clickable node with a real title,
+     * preferring labels with views/age/duration, topmost first.
+     * Navigation tabs, buttons and the channel header are excluded.
+     * Returns the tapped label, or null if nothing video-like exists.
+     */
+    fun clickFirstVideo(): String? {
+        val excluded = setOf(
+            "home", "shorts", "subscriptions", "library", "you", "videos",
+            "playlists", "community", "about", "search", "subscribe",
+            "subscribed", "join", "more", "share", "download", "save",
+            "notifications", "create", "history", "watch later", "trending"
+        )
+        val dm = resources.displayMetrics
+        val candidates = snapshot().filter { snap ->
+            snap.clickable && !snap.editable && !snap.password &&
+                snap.bounds.width() > dm.widthPixels * 0.45 &&
+                snap.bounds.height() > dm.heightPixels * 0.05 &&
+                snap.normLabel.length >= 12 &&
+                snap.normLabel !in excluded &&
+                excluded.none { snap.normLabel == it }
+        }
+        val ranked = candidates.sortedWith(
+            compareByDescending<NodeSnapshot> {
+                it.normLabel.contains("views") || it.normLabel.contains("ago") ||
+                    Regex("\\b\\d+:\\d{2}\\b").containsMatchIn(it.label)
+            }.thenBy { it.bounds.top }
+                .thenByDescending { it.area }
+        )
+        for (snap in ranked) {
+            if (clickNodeInternal(snap.node, prevalidated = false)) {
+                LogBus.log("Tap first video '${snap.label.take(60)}'")
+                markDirty()
+                return snap.label
+            }
+        }
+        LogBus.log("No video-like row found")
+        return null
     }
 
     // -------------------------------------------------------------- scroll

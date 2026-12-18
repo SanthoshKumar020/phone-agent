@@ -6,6 +6,13 @@ sealed class AgentCommand {
     data class WhatsAppMessage(val contact: String, val message: String) : AgentCommand()
     data class ZomatoOrder(val dish: String) : AgentCommand()
     data class ChatGptAsk(val question: String) : AgentCommand()
+    /** Search YouTube for [query]; if [channel], open that channel
+     *  first, then play its most [recent] video (else first result). */
+    data class YouTubePlay(
+        val query: String,
+        val recent: Boolean = false,
+        val channel: Boolean = false
+    ) : AgentCommand()
     data class TapText(val text: String) : AgentCommand()
     data class TypeText(val text: String) : AgentCommand()
     object ScrollDown : AgentCommand()
@@ -166,6 +173,9 @@ object CommandParser {
             parseWhatsApp(raw, s)?.let { return it }
             return AgentCommand.OpenApp("WhatsApp")
         }
+
+        // ---- YouTube play (channel / recent video / search+play) ----
+        parseYouTube(raw, s)?.let { return it }
 
         // ---- Zomato ----
         if (s.contains("zomato") || s.contains("ஸொமாட்டோ")) {
@@ -370,48 +380,195 @@ object CommandParser {
     }
 
     /**
-     * Patterns:
-     *  whatsapp la <contact> ku <message> message pannu
-     *  whatsapp la <contact> ku <message> anupu / send pannu
-     *  whatsapp <contact> <message>
-     *  <contact> ku whatsapp la <message> ...
+     * YouTube phrasings:
+     *  youtube open panni <channel> channel la recent video play pannu
+     *  youtube la <channel> oda latest video podu
+     *  <channel> channel la pudhu video play pannu   (YouTube implied)
+     *  youtube la <query> video play pannu / play <query> on youtube
+     * "open panni" (not just "open pannu") must not fall through to
+     * Unknown/Puriyala. Plain "youtube open pannu" stays OpenApp.
      */
-    private fun parseWhatsApp(raw: String, s: String): AgentCommand? {
-        // Remove the word whatsapp + location filler, keep original casing for contact/message.
-        var body = raw
-            .replace(Regex("(?i)whats\\s*app"), " ")
-            .replace(Regex("\\s+"), " ").trim()
-        val bodyNorm = norm(body)
+    private fun parseYouTube(raw: String, s: String): AgentCommand? {
+        if (s.startsWith("type ") || s.startsWith("ezhudhu ")) return null
+        val hasYouTube = s.contains("youtube") || s.contains("you tube")
+        val recent = Regex(
+            "\\b(recent|latest|pudhu|puthu|new|kadaisi|last)\\s+video\\b" +
+                "|\\bvideo\\s+(recent|latest)\\b"
+        ).containsMatchIn(s)
+        val channelWord = s.contains("channel")
+        val playWord = Regex("\\b(play|podu|podunga)\\b").containsMatchIn(s)
+        val videoWord = s.contains("video")
+        val triggered = if (hasYouTube) {
+            playWord || videoWord || channelWord || recent
+        } else {
+            channelWord && videoWord && playWord
+        }
+        if (!triggered) return null
 
-        val kuIdx = bodyNorm.indexOf(" ku ")
-        if (kuIdx > 0) {
-            val before = body.substring(0, kuIdx).trim()
-            var after = body.substring(kuIdx + 4).trim()
-            after = after
-                .replace(Regex("(?i)\\b(message|msg|anupu|anuppu|send|pannu|pannunga|sollu)\\b"), " ")
-                .replace(Regex("\\s+"), " ").trim()
-            val contact = clean(norm(before).replace(Regex("\\b(la|le)\\b"), " "))
-                .split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
-            if (contact.isNotEmpty()) {
-                return AgentCommand.WhatsAppMessage(contact, after.ifEmpty { "hi" })
+        var body = norm(raw.replace(Regex("(?i)you\\s*tube"), " "))
+        body = stripWhatsAppLead(body)
+        body = body
+            .replace(Regex("\\b(search panni|search pannu|search|thedu|thedi)\\b"), " ")
+            .replace(Regex("\\b(open panni|open pannu|open pannunga|open|launch)\\b"), " ")
+            .replace(Regex("\\b(recent|latest|pudhu|puthu|kadaisi|last|new)\\s+video\\b"), " ")
+            .replace(Regex("\\bvideo\\s+(recent|latest)\\b"), " ")
+            .replace(Regex("\\bchannel\\b"), " ")
+            .replace(Regex("\\b(play pannu|play pannunga|play|podu|podunga)\\b"), " ")
+            .replace(Regex("\\bvideo\\b"), " ")
+            .replace(Regex("\\b(la|le|oda|udaya|in|on|adhula|athula|apram|aduthu|then|and)\\b"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        val queryNorm = clean(body)
+        if (queryNorm.isEmpty() || queryNorm in listOf("music", "song")) return null
+
+        // Recover original casing ("VJ Siddhu vlog") from the raw text.
+        val wanted = queryNorm.split(" ")
+        val tokens = raw.split(Regex("\\s+"))
+            .map { it.trim('.', ',', '!', '?', '"', '\'') }
+            .filter { it.isNotEmpty() }
+        var query = queryNorm.split(" ")
+            .joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+        for (i in 0..tokens.size - wanted.size) {
+            val window = tokens.subList(i, i + wanted.size)
+            if (window.map { norm(it) } == wanted) {
+                query = window.joinToString(" ")
+                break
             }
         }
-        // "whatsapp sopna hi" -> contact = first word, rest = message.
-        // "whatsapp open pannu" is an app open, not a message to "Open".
-        val words = clean(bodyNorm).split(" ")
-            .filter { it.isNotEmpty() && it !in listOf("open", "launch") }
-        if (words.size >= 2) {
-            val contact = words[0].replaceFirstChar { it.uppercase() }
-            val msg = words.drop(1).joinToString(" ")
-                .replace(Regex("\\b(message|msg|anupu|send)\\b"), "").trim()
-            return AgentCommand.WhatsAppMessage(contact, msg.ifEmpty { "hi" })
+        return AgentCommand.YouTubePlay(
+            query = query,
+            recent = recent,
+            channel = channelWord || recent
+        )
+    }
+
+    /**
+     * Patterns (contact and message must never swap — the message is
+     * typed only inside the opened chat, the contact only into search):
+     *  whatsapp la <contact> ku <message> nu message pannu
+     *  whatsapp open pannu adhula <contact> ku <message> nu anupu
+     *  <contact> ku whatsapp la <message> nu message pannu
+     *  open whatsapp and send <message> to <contact>
+     *  whatsapp la <contact> <message> nu message pannu   (no "ku")
+     *  whatsapp <contact> <message>
+     * A trailing "nu" is the Tanglish quotative ("hi nu sollu" = say
+     * "hi"), never part of the message: "hi nu message pannu" -> "hi".
+     * Only the trailing command cluster is stripped, so a message that
+     * itself contains "message"/"pannu" survives intact.
+     */
+    private fun parseWhatsApp(raw: String, s: String): AgentCommand? {
+        // Work on the normalized form; contact is title-cased back.
+        var body = norm(raw.replace(Regex("(?i)whats\\s*app"), " "))
+        body = stripWhatsAppLead(body)
+        if (body.isEmpty()) return null
+
+        // Recover the contact's original casing ("SanRemes", not
+        // "Sanremes") from the raw utterance when it appears there.
+        fun display(contact: String): String {
+            val wanted = norm(contact).split(" ")
+            val tokens = raw.split(Regex("\\s+"))
+                .map { it.trim('.', ',', '!', '?', '"', '\'') }
+                .filter { it.isNotEmpty() }
+            for (i in 0..tokens.size - wanted.size) {
+                val window = tokens.subList(i, i + wanted.size)
+                if (window.map { norm(it) } == wanted) {
+                    return window.joinToString(" ") {
+                        it.replaceFirstChar { c -> c.uppercase() }
+                    }
+                }
+            }
+            return contact
         }
+
+        // "<contact> ku <message> ..." — contact may be several words.
+        Regex("^(.+?) ku (.+)$").find(body)?.let { m ->
+            val contact = cleanWhatsAppContact(m.groupValues[1])
+            val message = cleanWhatsAppMessage(m.groupValues[2])
+            if (contact.isNotEmpty()) {
+                return AgentCommand.WhatsAppMessage(display(contact), message.ifEmpty { "hi" })
+            }
+        }
+        // English: "send hi to SanRemes" / "send a hi message to SanRemes".
+        Regex("^send (?:a |an )?(.+?) to (.+)$").find(body)?.let { m ->
+            val contact = cleanWhatsAppContact(m.groupValues[2])
+            val message = cleanWhatsAppMessage(m.groupValues[1])
+            if (contact.isNotEmpty() && message.isNotEmpty()) {
+                return AgentCommand.WhatsAppMessage(display(contact), message)
+            }
+        }
+        // English: "to SanRemes send hi message".
+        Regex("^to (.+?) send (.+)$").find(body)?.let { m ->
+            val contact = cleanWhatsAppContact(m.groupValues[1])
+            val message = cleanWhatsAppMessage(m.groupValues[2])
+            if (contact.isNotEmpty()) {
+                return AgentCommand.WhatsAppMessage(display(contact), message.ifEmpty { "hi" })
+            }
+        }
+        // No "ku": "<contact> <message> nu message pannu" / "sopna hi".
+        // Contact is the first word here; multi-word names need "ku".
+        val rest = cleanWhatsAppMessage(body)
+        val words = rest.split(" ").filter { it.isNotEmpty() }
+        if (words.isEmpty()) return null
         if (words.size == 1) {
-            return AgentCommand.WhatsAppMessage(
-                words[0].replaceFirstChar { it.uppercase() }, "hi"
-            )
+            // "whatsapp open pannu" already stripped to empty above;
+            // a lone remaining word is a contact to message "hi".
+            val contact = cleanWhatsAppContact(words[0])
+            return if (contact.isEmpty()) null
+            else AgentCommand.WhatsAppMessage(display(contact), "hi")
         }
-        return null
+        val contact = cleanWhatsAppContact(words[0])
+        if (contact.isEmpty()) return null
+        val message = cleanWhatsAppMessage(words.drop(1).joinToString(" "))
+        return AgentCommand.WhatsAppMessage(display(contact), message.ifEmpty { "hi" })
+    }
+
+    /** Leading open/location filler: "open pannu adhula", "la", "and"… */
+    private fun stripWhatsAppLead(body: String): String {
+        var out = body.trim()
+        val lead = Regex(
+            "^(?:machi|please|pls|konjam|open panni|open pannu|open pannunga|open|launch|panni|" +
+                "adhula|athula|adula|adhule|adhil|in that|inside|ulla poi|ulla|" +
+                "poi|apram|aduthu|then|and|la|le|ku) +"
+        )
+        while (true) {
+            val next = out.replace(lead, "").trim()
+            if (next == out) return out
+            out = next
+        }
+    }
+
+    private fun cleanWhatsAppContact(rawContact: String): String {
+        var contact = stripWhatsAppLead(norm(rawContact))
+        contact = contact
+            .replace(Regex(" +(?:la|le|ku|open pannu|open)$"), "")
+            .replace(Regex("\\b(?:message|msg|send|anupu|anuppu)\\b"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        contact = clean(contact)
+        if (contact.isEmpty() || contact in listOf(
+                "open", "la", "le", "hi", "message", "send", "adhula", "athula"
+            )
+        ) return ""
+        return contact.split(" ")
+            .joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+    }
+
+    /**
+     * Strip exactly one trailing command cluster ("nu message pannu",
+     * "nu anupu", "send pannu", "nu sollu", bare "nu"/"message") and a
+     * leading "send". Internal words are kept: "message paathiya nu
+     * message pannu" -> "message paathiya", "velai pannu nu sollu" ->
+     * "velai pannu".
+     */
+    private fun cleanWhatsAppMessage(rawMessage: String): String {
+        var message = stripWhatsAppLead(norm(rawMessage))
+        message = message.replace(Regex("^send +"), "").trim()
+        message = message.replace(
+            Regex(
+                " +(?:nu +)?(?:message +|msg +)?" +
+                    "(?:pannu|pannunga|anupu|anuppu|send pannu|send|sollu|sollunga|kelu|kelunga)$"
+            ), ""
+        ).trim()
+        message = message.replace(Regex(" +(?:nu|message|msg)$"), "").trim()
+        return message.trim('"', '\'', ' ')
     }
 
     /**
