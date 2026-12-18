@@ -790,6 +790,14 @@ class AgentAccessibilityService : AccessibilityService() {
     fun hasViewChannel(): Boolean =
         RecoveryLogic.hasViewChannel(screenNodes())
 
+    fun screenHeightPx(): Int = resources.displayMetrics.heightPixels
+
+    /** Latest shelf present but clipped at bottom: scroll first. */
+    fun latestNeedsScroll(query: String): Boolean =
+        RecoveryLogic.latestNeedsScroll(
+            screenNodes(), query, screenWidthPx(), screenHeightPx()
+        )
+
     /**
      * Tap the first video at/below [belowY]: title text area first
      * (gesture at the middle band, title height — lands on the card),
@@ -801,7 +809,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val byKey = snaps.associateBy { it.toScreenNode() }
         val dm = resources.displayMetrics
         val titles = RecoveryLogic.rankVideoTitleCandidates(
-            nodes, query, dm.widthPixels, belowY
+            nodes, query, dm.widthPixels, belowY, dm.heightPixels
         )
         for (title in titles) {
             val snap = byKey[title] ?: continue
@@ -977,6 +985,19 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun hasEditableStrict(hints: List<String>): Boolean =
         findEditableStrict(hints) != null
+
+    /**
+     * Current text of a strict-hint field (e.g. the WhatsApp draft),
+     * or null if the field is absent. Hint text counts as empty.
+     * Used after a confirmation to check the draft survived the
+     * user switching apps before tapping Send.
+     */
+    fun draftTextStrict(hints: List<String>): String? {
+        val field = findEditableStrict(hints) ?: return null
+        val text = field.text?.toString().orEmpty()
+        val hint = field.hintText?.toString().orEmpty()
+        return if (text == hint) "" else text
+    }
 
     fun waitForEditableStrict(
         hints: List<String>,

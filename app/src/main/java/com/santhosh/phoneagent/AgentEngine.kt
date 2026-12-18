@@ -326,8 +326,58 @@ class AgentEngine(
         return found
     }
 
+    /**
+     * Return to the app a task was in before a confirmation/choice.
+     * The user may switch to MACHI (or anywhere) to answer; on "yes"
+     * MACHI itself reopens the target app and waits for it, instead
+     * of searching for buttons on the wrong screen and telling the
+     * user to finish the step (WhatsApp Send bug, 19 Dec 03:21).
+     */
+    private fun resumeToTaskApp(capturedPkg: String) {
+        val s = AgentAccessibilityService.instance ?: return
+        val decision = RecoveryLogic.decideConfirmResume(
+            capturedPkg, s.currentPackage(), ctx.packageName
+        )
+        if (decision != RecoveryLogic.ResumeAction.RELAUNCH_TARGET) return
+        LogBus.log(
+            "Confirm resume: screen changed to ${s.currentPackage()}, " +
+                "relaunching $capturedPkg"
+        )
+        if (AppLauncher.launchByPackage(ctx, capturedPkg)) {
+            waitForPackage(capturedPkg, 8000)
+            settle(1500, quietMs = 150)
+        } else {
+            LogBus.log("Confirm resume: relaunch of $capturedPkg failed")
+        }
+        checkAlive()
+    }
+
+    /** Foreground package right now, "" if accessibility is off. */
+    private fun foregroundPackage(): String =
+        AgentAccessibilityService.instance?.currentPackage().orEmpty()
+
     /** Ask confirmation by voice AND overlay buttons. Blocks worker thread. */
     private fun confirm(question: String): Boolean {
+        val taskPkg = foregroundPackage()
+        // Checkpoint before answering wherever the user is: target
+        // app + fingerprint + anchors, so resume re-grounds fresh.
+        AgentAccessibilityService.instance?.let { svc ->
+            val nodes = svc.screenNodes()
+            CheckpointStore.save(ctx, Checkpoint(
+                taskId = "confirm-${System.currentTimeMillis()}",
+                targetPkg = taskPkg,
+                pendingAction = question.take(80),
+                fingerprint = ScreenFingerprint.of(taskPkg, nodes),
+                anchors = SelectorPacks.forPackage(taskPkg)?.anchors
+                    ?: emptyList(),
+                payload = question.take(120),
+                createdMs = System.currentTimeMillis()
+            ))
+            val (kind, act) = InterruptionClassifier.classify(
+                taskPkg, taskPkg, ctx.packageName, nodes
+            )
+            LogBus.log("Supervisor confirm fp checkpoint, interruption=$kind/$act")
+        }
         voice.speak(question)
         val lock = Object()
         var answer: Boolean? = null
@@ -366,6 +416,10 @@ class AgentEngine(
         checkAlive()
         val ok = answer == true
         LogBus.log("Confirm '$question' -> $ok")
+        // Answered from MACHI / another screen? Go back to the
+        // task's app ourselves before the caller looks for buttons.
+        if (ok) resumeToTaskApp(taskPkg)
+        CheckpointStore.clear(ctx)
         return ok
     }
 
@@ -375,6 +429,7 @@ class AgentEngine(
      * Returns the 0-based index, or null on timeout/no match.
      */
     private fun listenChoice(question: String, options: List<String>): Int? {
+        val taskPkg = foregroundPackage()
         voice.speak(question)
         val lock = Object()
         var picked: Int? = null
@@ -409,6 +464,7 @@ class AgentEngine(
         voice.stopListening()
         checkAlive()
         LogBus.log("Voice choice -> $picked of $options")
+        if (picked != null) resumeToTaskApp(taskPkg)
         return picked
     }
 
@@ -965,8 +1021,28 @@ class AgentEngine(
         }
         if (!s.typeIntoFieldStrict(entity, listOf("search"))) return false
         checkAlive()
-        settle(1200, quietMs = 150)
+        settle(900, quietMs = 150)
         checkAlive()
+        // Submit: IME search/enter first; if that is unavailable tap
+        // the exact suggestion row. Typing alone leaves Instagram on
+        // the Explore grid with no results (Virat Kohli bug).
+        if (!s.imeEnterStrict(listOf("search"))) {
+            s.waitForExactText(entity, 2000) { alive() }
+            s.clickExactText(entity)
+        }
+        checkAlive()
+        settle(1500, quietMs = 180)
+        checkAlive()
+        // Accounts/People tab when the app offers one (Instagram).
+        if (s.isExactTextVisible("Accounts")) {
+            s.clickExactText("Accounts")
+            settle(1500, quietMs = 180)
+            checkAlive()
+        } else if (s.isExactTextVisible("People")) {
+            s.clickExactText("People")
+            settle(1200, quietMs = 150)
+            checkAlive()
+        }
         return true
     }
 
@@ -1138,7 +1214,7 @@ class AgentEngine(
             )
             return
         }
-        if (!openEntityResult(s, entity)) {
+        if (!openInstagramProfile(s, entity)) {
             voice.speak(
                 "$entity Instagram la kidaikala machi. Peru spelling " +
                     "check panni marupadiyum sollu, illa type pannidu"
@@ -1171,6 +1247,103 @@ class AgentEngine(
             }
             else -> voice.speak("$entity page open panniten machi")
         }
+    }
+
+    /**
+     * Open an Instagram profile with recovery: submit search if
+     * still on Explore grid, tap Accounts tab, tap exact/verified
+     * account row (text area, never avatar), verify profile screen
+     * (posts/followers/Follow). Bounded attempts, Back between.
+     */
+    private fun openInstagramProfile(
+        s: AgentAccessibilityService,
+        entity: String
+    ): Boolean {
+        var submitted = true // searchInApp already submitted once
+        var accountsTapped = false
+        for (attempt in 0..RecoveryLogic.MAX_INSTAGRAM_ATTEMPTS) {
+            checkAlive()
+            dismissSafePopups(s)
+            val state = RecoveryLogic.classifyInstagram(
+                s.screenNodes(), entity
+            )
+            val already = CanonicalIntent.toggleDecision(
+                CanonicalAction.FOLLOW, s.screenTexts()
+            ) == CanonicalIntent.ToggleDecision.ALREADY_DONE &&
+                state == RecoveryLogic.InstagramScreen.PROFILE
+            val action = RecoveryLogic.decideInstagram(
+                state, attempt, submitted, accountsTapped, already
+            )
+            LogBus.log("Instagram state=$state attempt=$attempt action=$action")
+            when (action) {
+                RecoveryLogic.InstagramAction.DONE,
+                RecoveryLogic.InstagramAction.TAP_FOLLOW -> return true
+                RecoveryLogic.InstagramAction.GIVE_UP -> return false
+                RecoveryLogic.InstagramAction.SUBMIT_SEARCH -> {
+                    if (!s.imeEnterStrict(listOf("search"))) {
+                        s.clickExactText(entity)
+                    }
+                    submitted = true
+                    settle(1500, quietMs = 180)
+                }
+                RecoveryLogic.InstagramAction.TAP_ACCOUNTS -> {
+                    accountsTapped = s.clickExactText("Accounts") ||
+                        s.clickExactText("People")
+                    if (!accountsTapped) {
+                        // No tab: submit again / scroll results.
+                        if (!submitted) {
+                            s.imeEnterStrict(listOf("search"))
+                            submitted = true
+                        } else {
+                            s.scrollForward()
+                        }
+                    }
+                    settle(1500, quietMs = 180)
+                }
+                RecoveryLogic.InstagramAction.TAP_ROW -> {
+                    val rows = RecoveryLogic.rankInstagramRows(
+                        s.screenNodes(), entity, s.screenWidthPx()
+                    )
+                    LogBus.log(
+                        "Instagram rows: ${rows.map { it.label }.take(4)}"
+                    )
+                    var opened = false
+                    for (row in rows.take(3)) {
+                        checkAlive()
+                        val (x, y) = RecoveryLogic.chatRowTapPoint(
+                            row, s.screenWidthPx(), attempt
+                        )
+                        if (s.tapAt(x, y)) {
+                            settle(2000, quietMs = 180)
+                            checkAlive()
+                            dismissSafePopups(s)
+                            if (RecoveryLogic.classifyInstagram(
+                                    s.screenNodes(), entity
+                                ) == RecoveryLogic.InstagramScreen.PROFILE
+                            ) { opened = true; break }
+                            // Wrong row/screen: back to results.
+                            recoverByBack(s, "instagram wrong row")
+                        }
+                    }
+                    if (opened) return true
+                    if (rows.isEmpty()) {
+                        // Results may be below fold / not submitted.
+                        if (!accountsTapped &&
+                            s.isExactTextVisible("Accounts")
+                        ) {
+                            accountsTapped = s.clickExactText("Accounts")
+                        } else {
+                            s.scrollForward()
+                        }
+                        settle(1300, quietMs = 150)
+                    }
+                }
+                RecoveryLogic.InstagramAction.BACK_AND_RETRY ->
+                    recoverByBack(s, "instagram $state")
+            }
+        }
+        return RecoveryLogic.classifyInstagram(s.screenNodes(), entity) ==
+            RecoveryLogic.InstagramScreen.PROFILE
     }
 
     /** Tap the first large square grid post below the profile header. */
@@ -1672,15 +1845,96 @@ class AgentEngine(
             return
         }
         checkAlive()
-        // Exact Send button only — a message bubble containing the
-        // word "send" must never be tapped as the send action.
-        val sent = s.waitForExactText("Send", 1500) { alive() } &&
-            s.clickExactAnyOf(listOf("Send", "Send message"))
+        val sent = sendWhatsAppMessage(s, contact, message)
         if (sent) {
             PrivacyLog.record(ctx, "whatsapp_send", "WhatsApp")
             pushUndo("WhatsApp message to $contact") { false } // cannot unsend
+            voice.speak("Anupitachu machi")
+        } else {
+            // Honest failure after bounded recovery — but the draft
+            // stays in the chat and WhatsApp is left in front; MACHI
+            // never just says "neeye send pannu" and walks away.
+            AppLauncher.launchByPackage(ctx, "com.whatsapp")
+            voice.speak(
+                "$contact chat la message ready-a irukku machi, " +
+                    "send button kandupudikka mudiyala. WhatsApp open " +
+                    "panniten, screen paaru"
+            )
         }
-        voice.speak(if (sent) "Anupitachu machi" else "Send button theriyala machi, neeye press pannu")
+    }
+
+    /**
+     * Actually send a confirmed WhatsApp message, recovering from
+     * screen changes: if the user answered the confirmation from
+     * MACHI/another app, relaunch WhatsApp; if the chat was lost,
+     * reopen it; if the draft vanished, retype the confirmed text;
+     * then tap the exact Send button and verify the draft cleared.
+     * Bounded attempts — never stuck, never "neeye press pannu".
+     */
+    private fun sendWhatsAppMessage(
+        s: AgentAccessibilityService,
+        contact: String,
+        message: String
+    ): Boolean {
+        for (attempt in 0 until RecoveryLogic.MAX_SEND_ATTEMPTS) {
+            checkAlive()
+            val foreground = s.currentPackage() == "com.whatsapp"
+            val state = if (foreground) s.whatsAppScreenState(contact)
+                else RecoveryLogic.WhatsAppScreen.UNKNOWN
+            val draft = if (foreground) s.draftTextStrict(whatsAppMessageHints)
+                else null
+            val draftPresent = draft != null &&
+                (draft == message || draft.contains(message))
+            val sendVisible = foreground &&
+                (s.isExactTextVisible("Send") ||
+                    s.isExactTextVisible("Send message"))
+            val action = RecoveryLogic.decideWhatsAppSend(
+                state, attempt, foreground, draftPresent, sendVisible
+            )
+            LogBus.log(
+                "WhatsApp send attempt=$attempt fg=$foreground state=$state " +
+                    "draft=$draftPresent send=$sendVisible -> $action"
+            )
+            when (action) {
+                RecoveryLogic.SendAction.TAP_SEND -> {
+                    // Exact Send button only — a message bubble
+                    // containing "send" must never be tapped.
+                    val tapped = s.waitForExactText("Send", 2000) { alive() } &&
+                        s.clickExactAnyOf(listOf("Send", "Send message"))
+                    if (tapped) {
+                        settle(1500, quietMs = 150)
+                        val after = s.draftTextStrict(whatsAppMessageHints)
+                        if (after.isNullOrBlank() || after != message) {
+                            return true
+                        }
+                        LogBus.log("Send tapped but draft still present, retrying")
+                    }
+                }
+                RecoveryLogic.SendAction.RETYPE_DRAFT -> {
+                    if (s.typeIntoFieldStrict(message, whatsAppMessageHints)) {
+                        settle(1200, quietMs = 120)
+                    }
+                }
+                RecoveryLogic.SendAction.REOPEN_CHAT -> {
+                    if (!openWhatsAppChat(s, contact)) return false
+                    if (!s.waitForEditableStrict(whatsAppMessageHints, 3000) { alive() }) {
+                        return false
+                    }
+                }
+                RecoveryLogic.SendAction.RELAUNCH_APP -> {
+                    voice.speak("WhatsApp ku thirumba poren machi")
+                    if (!AppLauncher.launchByPackage(ctx, "com.whatsapp")) {
+                        return false
+                    }
+                    waitForPackage("com.whatsapp", 8000)
+                    settle(1800, quietMs = 180)
+                }
+                RecoveryLogic.SendAction.BACK_AND_RETRY ->
+                    recoverByBack(s, "send step state=$state")
+                RecoveryLogic.SendAction.GIVE_UP -> return false
+            }
+        }
+        return false
     }
 
     /** Back out of a wrong screen/popup and let the tree settle. */
@@ -1916,26 +2170,59 @@ class AgentEngine(
         query: String,
         channel: Boolean
     ): Boolean {
-        for (attempt in 0..RecoveryLogic.MAX_YOUTUBE_ATTEMPTS) {
+        var attempt = 0
+        var scrollsDone = 0
+        while (attempt <= RecoveryLogic.MAX_YOUTUBE_ATTEMPTS) {
             checkAlive()
             val state = s.youTubeScreenState(query)
             val action = RecoveryLogic.decideYouTube(
                 state, attempt, s.hasLatestSection(),
-                s.hasViewChannel(), channel
+                s.hasViewChannel(), channel,
+                latestNeedsScroll = channel && s.latestNeedsScroll(query),
+                scrollsDone = scrollsDone
             )
-            LogBus.log("YouTube state=$state attempt=$attempt action=$action")
+            LogBus.log("YouTube state=$state attempt=$attempt scrolls=$scrollsDone action=$action")
             when (action) {
                 RecoveryLogic.YouTubeAction.DONE -> return true
                 RecoveryLogic.YouTubeAction.GIVE_UP -> break
+                RecoveryLogic.YouTubeAction.SCROLL_TO_LATEST -> {
+                    // Sponsored ad + channel card fill the screen,
+                    // Latest shelf clipped at bottom: scroll it fully
+                    // into view (never tap the ad), then re-decide
+                    // without consuming a strategy attempt.
+                    LogBus.log("YouTube Latest clipped, scrolling down")
+                    s.scrollForward()
+                    scrollsDone++
+                    checkAlive()
+                    settle(1400, quietMs = 180)
+                    checkAlive()
+                    continue
+                }
                 RecoveryLogic.YouTubeAction.BACK_AND_RETRY -> {
                     recoverByBack(s, "youtube $state attempt $attempt")
+                    attempt++
                     continue
                 }
                 RecoveryLogic.YouTubeAction.TAP_LATEST_VIDEO -> {
-                    // The recent video is already visible under
-                    // "Latest from <channel>" — tap it directly
-                    // instead of detouring through the channel page.
-                    if (s.clickLatestVideo(query) != null &&
+                    // Tap the first Latest video thumbnail/title.
+                    // If nothing tappable is fully visible (clipped
+                    // at bottom / ad above), scroll and retry —
+                    // never tap the sponsored Watch/Sign up CTA.
+                    var tappedLatest = s.clickLatestVideo(query)
+                    var scrollRetry = 0
+                    while (tappedLatest == null && scrollRetry < 3) {
+                        LogBus.log("Latest video not tappable, scrolling")
+                        s.scrollForward()
+                        scrollRetry++
+                        checkAlive()
+                        settle(1400, quietMs = 180)
+                        checkAlive()
+                        if (s.youTubeScreenState(query) ==
+                            RecoveryLogic.YouTubeScreen.PLAYING
+                        ) return true
+                        tappedLatest = s.clickLatestVideo(query)
+                    }
+                    if (tappedLatest != null &&
                         waitYouTubePlaying(s, query, 4000)
                     ) return true
                     checkAlive()
@@ -1966,14 +2253,26 @@ class AgentEngine(
                     ) {
                         openChannelVideosAndPlay(s, query)
                     } else {
-                        s.clickFirstVideo(query) != null &&
-                            waitYouTubePlaying(s, query, 4000)
+                        // Sponsored card may occupy the top; real
+                        // first video below it / below the fold.
+                        var first = s.clickFirstVideo(query)
+                        var scrollRetry = 0
+                        while (first == null && scrollRetry < 3) {
+                            s.scrollForward()
+                            scrollRetry++
+                            checkAlive()
+                            settle(1400, quietMs = 180)
+                            checkAlive()
+                            first = s.clickFirstVideo(query)
+                        }
+                        first != null && waitYouTubePlaying(s, query, 4000)
                     }
                     if (tapped) return true
                     checkAlive()
                     recoverYouTubeToResults(s, query)
                 }
             }
+            attempt++
         }
         return s.youTubeScreenState(query) ==
             RecoveryLogic.YouTubeScreen.PLAYING
@@ -1995,8 +2294,19 @@ class AgentEngine(
         if (s.youTubeScreenState(query) ==
             RecoveryLogic.YouTubeScreen.PLAYING
         ) return true
-        return s.clickFirstVideo(query) != null &&
-            waitYouTubePlaying(s, query, 4000)
+        // First video may be below the fold / under a sponsored
+        // card: scroll and retry, ad candidates are excluded.
+        var tapped = s.clickFirstVideo(query)
+        var scrollRetry = 0
+        while (tapped == null && scrollRetry < 3) {
+            s.scrollForward()
+            scrollRetry++
+            checkAlive()
+            settle(1400, quietMs = 180)
+            checkAlive()
+            tapped = s.clickFirstVideo(query)
+        }
+        return tapped != null && waitYouTubePlaying(s, query, 4000)
     }
 
     /** Wait until playback is verifiable (player controls / watch UI). */
@@ -2124,9 +2434,19 @@ class AgentEngine(
             voice.speak("ChatGPT la type panna box illa machi, login pannirukkiya nu paaru")
             return
         }
-        val sent = clickAnyOfWhenReady(s, listOf("Send", "Send message", "Submit"), 2000)
+        var sent = clickAnyOfWhenReady(s, listOf("Send", "Send message", "Submit"), 2000)
         if (!sent) {
-            voice.speak("Send button theriyala machi")
+            // Screen may have changed while typing: return to
+            // ChatGPT ourselves and try once more before reporting.
+            resumeToTaskApp("com.openai.chatgpt")
+            sent = clickAnyOfWhenReady(s, listOf("Send", "Send message", "Submit"), 2500)
+        }
+        if (!sent) {
+            AppLauncher.launchByPackage(ctx, "com.openai.chatgpt")
+            voice.speak(
+                "Kelvi type panniten machi, send button kandupudikka " +
+                    "mudiyala. ChatGPT open panniten, screen paaru"
+            )
             return
         }
         pushUndo("ChatGPT question") {

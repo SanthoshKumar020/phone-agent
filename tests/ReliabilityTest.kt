@@ -553,6 +553,235 @@ fun main() {
         RecoveryLogic.tapXInSafeBand(ytX, W) &&
             ytY.toInt() == ytTitles.first().centerY)
 
+    // Sponsored ad top + channel card + Latest clipped at bottom
+    // (screenshot 19 Dec): ad never tapped, scroll to Latest first.
+    val ytAdResults = listOf(
+        node(label = "vj siddhu vlogs", cls = "android.widget.EditText",
+            l = 140, t = 80, r = 900, b = 180, editable = true),
+        // Sponsored card
+        node(label = "Amazing product offer video title here",
+            l = 40, t = 300, r = 1000, b = 430),
+        node(label = "Sponsored", l = 40, t = 450, r = 300, b = 520),
+        node(label = "Watch", l = 40, t = 560, r = 500, b = 660,
+            clickable = true),
+        node(label = "Sign up", l = 540, t = 560, r = 1040, b = 660,
+            clickable = true),
+        // Channel card
+        node(label = "Vj Siddhu Vlogs", l = 300, t = 900, r = 900, b = 1000),
+        node(label = "View channel", l = 540, t = 1100, r = 1040, b = 1200,
+            clickable = true),
+        // Latest shelf clipped at bottom (H=2400)
+        node(label = "Latest from Vj Siddhu Vlogs",
+            l = 40, t = 2050, r = 900, b = 2140),
+        node(label = "London pocket full vlog episode one title",
+            l = 40, t = 2320, r = 1000, b = 2470)
+    )
+    rcheck("yt-ad-title-excluded",
+        RecoveryLogic.rankVideoTitleCandidates(
+            ytAdResults, "vj siddhu vlogs", W, 0, 2400)
+            .none { it.label.contains("Amazing product") })
+    rcheck("yt-ad-cta-never-candidate",
+        RecoveryLogic.rankVideoTitleCandidates(
+            ytAdResults, "vj siddhu vlogs", W, 0, 2400)
+            .none { it.normLabel in setOf("watch", "sign up") } &&
+        RecoveryLogic.rankVideoCardCandidates(
+            ytAdResults, "vj siddhu vlogs", W, 2400, 0)
+            .none { it.normLabel in setOf("watch", "sign up") })
+    rcheck("yt-latest-clipped-needs-scroll",
+        RecoveryLogic.latestNeedsScroll(
+            ytAdResults, "vj siddhu vlogs", W, 2400))
+    rcheck("yt-decide-scroll-to-latest",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 0,
+            hasLatest = true, hasViewChannel = true,
+            channelRequest = true, latestNeedsScroll = true,
+            scrollsDone = 0) ==
+            RecoveryLogic.YouTubeAction.SCROLL_TO_LATEST)
+    rcheck("yt-decide-scroll-bounded-then-tap",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 0,
+            hasLatest = true, hasViewChannel = true,
+            channelRequest = true, latestNeedsScroll = true,
+            scrollsDone = 3) ==
+            RecoveryLogic.YouTubeAction.TAP_LATEST_VIDEO)
+    // After scrolling, Latest title fully visible -> tappable, no scroll.
+    val ytScrolled = listOf(
+        node(label = "Latest from Vj Siddhu Vlogs",
+            l = 40, t = 300, r = 900, b = 390),
+        node(label = "London pocket full vlog episode one title",
+            l = 40, t = 900, r = 1000, b = 1050)
+    )
+    rcheck("yt-latest-visible-no-scroll",
+        !RecoveryLogic.latestNeedsScroll(
+            ytScrolled, "vj siddhu vlogs", W, 2400))
+    rcheck("yt-latest-visible-title-first",
+        RecoveryLogic.rankVideoTitleCandidates(
+            ytScrolled, "vj siddhu vlogs", W, 390, 2400)
+            .firstOrNull()?.label ==
+            "London pocket full vlog episode one title")
+
+    // Confirmation resume (19 Dec 03:21): answered from MACHI ->
+    // relaunch WhatsApp; still in WhatsApp -> stay; task started in
+    // MACHI itself -> stay; unknown captured -> stay.
+    rcheck("resume-from-machi-relaunches-whatsapp",
+        RecoveryLogic.decideConfirmResume(
+            "com.whatsapp", "com.santhosh.phoneagent",
+            "com.santhosh.phoneagent") ==
+            RecoveryLogic.ResumeAction.RELAUNCH_TARGET)
+    rcheck("resume-still-in-whatsapp-stays",
+        RecoveryLogic.decideConfirmResume(
+            "com.whatsapp", "com.whatsapp",
+            "com.santhosh.phoneagent") ==
+            RecoveryLogic.ResumeAction.STAY)
+    rcheck("resume-task-in-machi-stays",
+        RecoveryLogic.decideConfirmResume(
+            "com.santhosh.phoneagent", "com.whatsapp",
+            "com.santhosh.phoneagent") ==
+            RecoveryLogic.ResumeAction.STAY)
+    rcheck("resume-unknown-captured-stays",
+        RecoveryLogic.decideConfirmResume(
+            "", "com.santhosh.phoneagent",
+            "com.santhosh.phoneagent") ==
+            RecoveryLogic.ResumeAction.STAY)
+    rcheck("resume-other-app-relaunches",
+        RecoveryLogic.decideConfirmResume(
+            "com.instagram.android", "com.android.chrome",
+            "com.santhosh.phoneagent") ==
+            RecoveryLogic.ResumeAction.RELAUNCH_TARGET)
+    // WhatsApp send recovery decisions.
+    rcheck("send-not-foreground-relaunches",
+        RecoveryLogic.decideWhatsAppSend(
+            RecoveryLogic.WhatsAppScreen.UNKNOWN, 0,
+            foreground = false, draftPresent = false,
+            sendVisible = false) ==
+            RecoveryLogic.SendAction.RELAUNCH_APP)
+    rcheck("send-chat-draft-send-visible-taps",
+        RecoveryLogic.decideWhatsAppSend(
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN, 0,
+            foreground = true, draftPresent = true,
+            sendVisible = true) ==
+            RecoveryLogic.SendAction.TAP_SEND)
+    rcheck("send-draft-lost-retypes",
+        RecoveryLogic.decideWhatsAppSend(
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN, 1,
+            foreground = true, draftPresent = false,
+            sendVisible = false) ==
+            RecoveryLogic.SendAction.RETYPE_DRAFT)
+    rcheck("send-chat-lost-reopens",
+        RecoveryLogic.decideWhatsAppSend(
+            RecoveryLogic.WhatsAppScreen.CHAT_LIST, 1,
+            foreground = true, draftPresent = false,
+            sendVisible = false) ==
+            RecoveryLogic.SendAction.REOPEN_CHAT)
+    rcheck("send-popup-backs-out",
+        RecoveryLogic.decideWhatsAppSend(
+            RecoveryLogic.WhatsAppScreen.PROFILE_POPUP, 1,
+            foreground = true, draftPresent = false,
+            sendVisible = false) ==
+            RecoveryLogic.SendAction.BACK_AND_RETRY)
+    rcheck("send-bounded-give-up",
+        RecoveryLogic.decideWhatsAppSend(
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN,
+            RecoveryLogic.MAX_SEND_ATTEMPTS,
+            foreground = true, draftPresent = true,
+            sendVisible = true) ==
+            RecoveryLogic.SendAction.GIVE_UP)
+
+    // Instagram Virat Kohli: explore grid -> submit -> Accounts ->
+    // verified row -> profile -> follow verify.
+    val igExplore = listOf(
+        node(label = "Search", cls = "android.widget.EditText",
+            l = 40, t = 100, r = 1040, b = 200, editable = true),
+        node(label = "Virat Kohli", l = 40, t = 220, r = 600, b = 300)
+    )
+    rcheck("ig-explore-or-results-classified",
+        RecoveryLogic.classifyInstagram(igExplore, "Virat Kohli") ==
+            RecoveryLogic.InstagramScreen.SEARCH_RESULTS)
+    rcheck("ig-decide-accounts-tab",
+        RecoveryLogic.decideInstagram(
+            RecoveryLogic.InstagramScreen.SEARCH_RESULTS, 0,
+            submitted = true, accountsTapped = false,
+            alreadyFollowing = false) ==
+            RecoveryLogic.InstagramAction.TAP_ACCOUNTS)
+    val igAccounts = listOf(
+        node(label = "Accounts", l = 300, t = 250, r = 600, b = 330,
+            clickable = true),
+        node(label = "virat.kohli", l = 300, t = 450, r = 800, b = 530),
+        node(label = "Virat Kohli Verified", l = 300, t = 540, r = 900, b = 620),
+        node(label = "virat fan page official", l = 300, t = 750, r = 900, b = 830)
+    )
+    rcheck("ig-accounts-classified",
+        RecoveryLogic.classifyInstagram(igAccounts, "Virat Kohli") ==
+            RecoveryLogic.InstagramScreen.ACCOUNTS)
+    rcheck("ig-verified-row-first",
+        RecoveryLogic.rankInstagramRows(igAccounts, "Virat Kohli", W)
+            .firstOrNull()?.label == "Virat Kohli Verified")
+    val igProfile = listOf(
+        node(label = "virat.kohli", l = 300, t = 200, r = 800, b = 280),
+        node(label = "Posts", l = 100, t = 500, r = 300, b = 580),
+        node(label = "Followers", l = 400, t = 500, r = 650, b = 580),
+        node(label = "Following", l = 700, t = 500, r = 950, b = 580),
+        node(label = "Follow", l = 40, t = 700, r = 520, b = 800,
+            clickable = true)
+    )
+    rcheck("ig-profile-classified",
+        RecoveryLogic.classifyInstagram(igProfile, "Virat Kohli") ==
+            RecoveryLogic.InstagramScreen.PROFILE)
+    rcheck("ig-decide-tap-follow-on-profile",
+        RecoveryLogic.decideInstagram(
+            RecoveryLogic.InstagramScreen.PROFILE, 0,
+            submitted = true, accountsTapped = true,
+            alreadyFollowing = false) ==
+            RecoveryLogic.InstagramAction.TAP_FOLLOW)
+    rcheck("ig-decide-already-following-done",
+        RecoveryLogic.decideInstagram(
+            RecoveryLogic.InstagramScreen.PROFILE, 0,
+            submitted = true, accountsTapped = true,
+            alreadyFollowing = true) ==
+            RecoveryLogic.InstagramAction.DONE)
+
+    // Supervisor: fingerprint/settle/interruption/loop/packs/
+    // checkpoint/macro/reflector (original code, research ideas).
+    val fp1 = ScreenFingerprint.of("com.whatsapp", igProfile)
+    val fp2 = ScreenFingerprint.of("com.whatsapp", igProfile)
+    rcheck("sup-fingerprint-stable", fp1 == fp2 && fp1.length == 16)
+    val settle = SettleTracker(quietMs = 350)
+    settle.start(1000); settle.onEvent(1200)
+    rcheck("sup-settle-not-yet", !settle.isSettled(1400))
+    rcheck("sup-settle-quiet", settle.isSettled(1700))
+    rcheck("sup-never-tap-allow", InterruptionClassifier.neverTap("Allow"))
+    rcheck("sup-never-tap-signup", InterruptionClassifier.neverTap("Sign up"))
+    val (igKind, igAct) = InterruptionClassifier.classify(
+        "com.android.vending", "com.instagram.android",
+        "com.santhosh.phoneagent", igProfile)
+    rcheck("sup-unexpected-package-back-relaunch",
+        igKind == Interruption.UNEXPECTED_PACKAGE &&
+            igAct == SupervisorAction.BACK_AND_RELAUNCH)
+    val loop = LoopDetector()
+    loop.record("a", "tap"); loop.record("a", "tap")
+    rcheck("sup-loop-detected", loop.record("a", "tap"))
+    rcheck("sup-selector-pack-whatsapp",
+        SelectorPacks.forPackage("com.whatsapp")?.anchors
+            ?.contains("message") == true)
+    val cp = Checkpoint("t1", "com.whatsapp", "send", fp1,
+        listOf("message"), "hi", 1000)
+    rcheck("sup-checkpoint-roundtrip",
+        Checkpoint.deserialize(cp.serialize()) == cp)
+    rcheck("sup-checkpoint-expiry",
+        cp.isExpired(1000 + Checkpoint.EXPIRY_MS + 1))
+    rcheck("sup-macro-validate-ok",
+        MacroReplay.validate(Macro("m", "com.whatsapp",
+            listOf(MacroStep("tap_exact", "Search")))))
+    rcheck("sup-macro-validate-never-tap",
+        !MacroReplay.validate(Macro("m", "com.whatsapp",
+            listOf(MacroStep("tap_exact", "Allow")))))
+    rcheck("sup-reflector-no-effect",
+        Reflector.reflect(fp1, fp1, "com.whatsapp", "com.whatsapp",
+            false).first == ReflectVerdict.NO_EFFECT)
+    rcheck("sup-reflector-success",
+        Reflector.reflect(fp1, "other", "com.whatsapp", "com.whatsapp",
+            false).first == ReflectVerdict.SUCCESS)
+
     println("RELIABILITY_KOTLIN: $passed passed, $failed failed")
     if (failed > 0) throw AssertionError("$failed reliability checks failed")
     println("ALL_RELIABILITY_TESTS_OK")

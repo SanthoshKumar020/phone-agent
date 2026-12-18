@@ -332,7 +332,7 @@ object RecoveryLogic {
     enum class YouTubeAction {
         DONE, TAP_LATEST_VIDEO, TAP_CHANNEL_THEN_VIDEOS,
         TAP_VIEW_CHANNEL_THEN_VIDEOS, TAP_FIRST_VIDEO,
-        BACK_AND_RETRY, GIVE_UP
+        SCROLL_TO_LATEST, BACK_AND_RETRY, GIVE_UP
     }
 
     const val MAX_YOUTUBE_ATTEMPTS = 4
@@ -357,6 +357,87 @@ object RecoveryLogic {
 
     fun hasViewChannel(nodes: List<ScreenNode>): Boolean = nodes.any {
         !it.editable && (it.normLabel == "view channel" || it.normDesc == "view channel")
+    }
+
+    // Sponsored ad on results (screenshot 19 Dec): ad card at top
+    // with "Sponsored" + Watch/Sign up CTA, channel card, then
+    // "Latest from …" only partially visible at the bottom. Rules:
+    // never tap anything in the ad band (Watch/Sign up/Visit are
+    // advertiser CTAs), and scroll until the Latest video is fully
+    // on screen before tapping its thumbnail/title.
+    private val AD_CTA = setOf(
+        "watch", "sign up", "signup", "visit advertiser", "visit site",
+        "learn more", "install", "download app", "get offer",
+        "shop now", "book now", "apply now", "sponsored", "ad"
+    )
+
+    fun isAdMarker(node: ScreenNode): Boolean =
+        !node.editable && (node.normLabel in AD_CTA ||
+            node.normDesc in AD_CTA ||
+            node.normLabel.startsWith("sponsored") ||
+            node.normDesc.startsWith("sponsored"))
+
+    /**
+     * Vertical band occupied by the sponsored card, or null. Markers
+     * (Sponsored label + CTA buttons) bracket the card; expand a
+     * little above the label for the thumbnail. A band covering most
+     * of the screen is not trusted (markers may be unrelated).
+     */
+    fun adBand(nodes: List<ScreenNode>, screenHeight: Int): IntRange? {
+        val markers = nodes.filter { isAdMarker(it) && it.height > 0 }
+        if (markers.isEmpty()) return null
+        val top = (markers.minOf { it.top } - 500).coerceAtLeast(0)
+        val bottom = markers.maxOf { it.bottom } + 80
+        if (screenHeight > 0 && bottom - top > screenHeight * 0.75) {
+            // Fall back to just the marker span.
+            return markers.minOf { it.top }..markers.maxOf { it.bottom }
+        }
+        return top..bottom
+    }
+
+    /** True if [node] is an ad CTA or sits inside the sponsored band. */
+    fun isInAdBand(
+        node: ScreenNode,
+        nodes: List<ScreenNode>,
+        screenHeight: Int
+    ): Boolean {
+        if (isAdMarker(node)) return true
+        if (node.normLabel.contains("sponsored") ||
+            node.normDesc.contains("sponsored")
+        ) return true
+        val band = adBand(nodes, screenHeight) ?: return false
+        // Candidate centre inside the ad band = part of the ad card.
+        return node.centerY in band
+    }
+
+    /** Fully tappable on screen (not clipped by the bottom edge). */
+    fun isFullyVisible(node: ScreenNode, screenHeight: Int): Boolean {
+        if (screenHeight <= 0) return true
+        return node.top >= 0 && node.bottom <= screenHeight * 0.96 &&
+            node.centerY <= screenHeight * 0.92
+    }
+
+    /**
+     * Latest shelf exists but its first video is not yet fully
+     * tappable (header low on screen / title clipped at bottom /
+     * only the ad + channel card are visible): scroll first.
+     */
+    fun latestNeedsScroll(
+        nodes: List<ScreenNode>,
+        query: String,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Boolean {
+        val y = latestSectionY(nodes) ?: return false
+        if (screenHeight > 0 && y > screenHeight * 0.50) return true
+        val titles = rankVideoTitleCandidates(
+            nodes, query, screenWidth, y, screenHeight
+        )
+        if (titles.isNotEmpty()) return false
+        val cards = rankVideoCardCandidates(
+            nodes, query, screenWidth, screenHeight, y
+        )
+        return cards.isEmpty()
     }
 
     fun classifyYouTube(nodes: List<ScreenNode>, query: String): YouTubeScreen {
@@ -403,7 +484,8 @@ object RecoveryLogic {
         nodes: List<ScreenNode>,
         query: String,
         screenWidth: Int,
-        belowY: Int = 0
+        belowY: Int = 0,
+        screenHeight: Int = 0
     ): List<ScreenNode> {
         val q = normalize(query)
         return nodes.filter { node ->
@@ -413,9 +495,12 @@ object RecoveryLogic {
                 node.label.trim().length >= 12 &&
                 node.normLabel != q &&
                 node.normLabel !in YT_EXCLUDED &&
+                node.normLabel !in AD_CTA &&
                 !node.normLabel.startsWith("latest from") &&
                 !isViewsAgeLine(node.normLabel) &&
-                !isAvatarLike(node, screenWidth)
+                !isAvatarLike(node, screenWidth) &&
+                !isInAdBand(node, nodes, screenHeight) &&
+                isFullyVisible(node, screenHeight)
         }.sortedWith(
             compareBy<ScreenNode> { it.top }
                 .thenByDescending { it.width }
@@ -447,8 +532,15 @@ object RecoveryLogic {
                 (screenHeight <= 0 || node.height >= screenHeight * 0.07) &&
                 node.normLabel != q && node.normDesc != q &&
                 node.normLabel !in YT_EXCLUDED &&
+                node.normLabel !in AD_CTA && node.normDesc !in AD_CTA &&
                 !node.normLabel.startsWith("latest from") &&
                 !isAvatarLike(node, screenWidth) &&
+                !isInAdBand(node, nodes, screenHeight) &&
+                // Thumbnail/title area must be on screen, not
+                // clipped at the bottom edge (scroll first instead).
+                (screenHeight <= 0 ||
+                    (node.top < screenHeight * 0.78 &&
+                        node.centerY <= screenHeight * 0.92)) &&
                 // A card wrapping Subscribe is the channel card.
                 nodes.none { inner ->
                     inner !== node && !inner.editable &&
@@ -484,12 +576,19 @@ object RecoveryLogic {
         attempt: Int,
         hasLatest: Boolean,
         hasViewChannel: Boolean,
-        channelRequest: Boolean
+        channelRequest: Boolean,
+        latestNeedsScroll: Boolean = false,
+        scrollsDone: Int = 0
     ): YouTubeAction {
         if (state == YouTubeScreen.PLAYING) return YouTubeAction.DONE
         if (attempt >= MAX_YOUTUBE_ATTEMPTS) return YouTubeAction.GIVE_UP
         if (state == YouTubeScreen.UNKNOWN) return YouTubeAction.BACK_AND_RETRY
         if (!channelRequest) return YouTubeAction.TAP_FIRST_VIDEO
+        // Latest shelf clipped at the bottom (ad + channel card fill
+        // the screen): scroll it into view before any tap, bounded.
+        if (hasLatest && latestNeedsScroll && scrollsDone < 3 &&
+            state == YouTubeScreen.SEARCH_RESULTS
+        ) return YouTubeAction.SCROLL_TO_LATEST
         return when (attempt) {
             0 -> if (hasLatest) YouTubeAction.TAP_LATEST_VIDEO
                  else YouTubeAction.TAP_CHANNEL_THEN_VIDEOS
@@ -501,6 +600,182 @@ object RecoveryLogic {
             2 -> if (hasLatest) YouTubeAction.TAP_LATEST_VIDEO
                  else YouTubeAction.TAP_FIRST_VIDEO
             else -> YouTubeAction.TAP_FIRST_VIDEO
+        }
+    }
+
+    // ------------------------------------------------------ Instagram
+    // Bug: search typed on Explore grid, never submitted, no
+    // Accounts tab tap, stuck. Flow: type -> search/enter submit ->
+    // Accounts tab -> exact/verified row -> profile -> Follow ->
+    // verify Following. Recovery at each step, bounded.
+    enum class InstagramScreen {
+        EXPLORE_GRID, SEARCH_RESULTS, ACCOUNTS, PROFILE, UNKNOWN
+    }
+
+    enum class InstagramAction {
+        SUBMIT_SEARCH, TAP_ACCOUNTS, TAP_ROW, TAP_FOLLOW,
+        DONE, BACK_AND_RETRY, GIVE_UP
+    }
+
+    const val MAX_INSTAGRAM_ATTEMPTS = 4
+
+    fun classifyInstagram(
+        nodes: List<ScreenNode>,
+        entity: String
+    ): InstagramScreen {
+        val labels = nodes.filter { !it.editable }
+            .flatMap { listOf(it.normLabel, it.normDesc) }.toSet()
+        val profileMarkers = listOf("posts", "followers", "following")
+            .count { it in labels }
+        if (profileMarkers >= 2 &&
+            ("follow" in labels || "following" in labels ||
+                "message" in labels)
+        ) return InstagramScreen.PROFILE
+        if ("accounts" in labels) return InstagramScreen.ACCOUNTS
+        val searchBox = nodes.any { isSearchBox(it) }
+        val q = normalize(entity)
+        val entityVisible = q.isNotEmpty() && nodes.any {
+            !it.editable && normalize(it.label).contains(q)
+        }
+        if (searchBox && entityVisible) return InstagramScreen.SEARCH_RESULTS
+        if (searchBox || "explore" in labels ||
+            labels.any { it.contains("search and explore") }
+        ) return InstagramScreen.EXPLORE_GRID
+        return InstagramScreen.UNKNOWN
+    }
+
+    /**
+     * Account rows for [entity], best first: exact name, verified
+     * row (name + verified), username form (viratkohli / virat.kohli),
+     * then all-token matches. Avatars, tabs and buttons excluded.
+     */
+    fun rankInstagramRows(
+        nodes: List<ScreenNode>,
+        entity: String,
+        screenWidth: Int
+    ): List<ScreenNode> {
+        val q = normalize(entity)
+        if (q.isEmpty()) return emptyList()
+        val tokens = q.split(' ').filter { it.length > 1 }
+        val usernameForms = setOf(
+            q.replace(" ", ""), q.replace(" ", "."), q.replace(" ", "_")
+        )
+        fun score(node: ScreenNode): Int {
+            val n = node.normLabel
+            val raw = node.label.lowercase().trim()
+            return when {
+                n.contains(q) && n.contains("verified") -> 100
+                raw == entity.lowercase().trim() -> 98
+                raw in usernameForms -> 90
+                n == q -> 85
+                n.contains(q) -> 80
+                tokens.isNotEmpty() && tokens.all { n.contains(it) } -> 60
+                else -> 0
+            }
+        }
+        return nodes.filter { node ->
+            !node.editable && node.width > 0 && node.height > 0 &&
+                node.normLabel !in setOf(
+                    "accounts", "tags", "places", "audio", "top",
+                    "follow", "following", "search", "explore"
+                ) && !isAvatarLike(node, screenWidth) && score(node) > 0
+        }.sortedWith(
+            compareByDescending<ScreenNode> { score(it) }
+                .thenBy { it.top }
+        )
+    }
+
+    fun decideInstagram(
+        state: InstagramScreen,
+        attempt: Int,
+        submitted: Boolean,
+        accountsTapped: Boolean,
+        alreadyFollowing: Boolean
+    ): InstagramAction {
+        if (alreadyFollowing) return InstagramAction.DONE
+        if (attempt >= MAX_INSTAGRAM_ATTEMPTS) return InstagramAction.GIVE_UP
+        return when (state) {
+            InstagramScreen.PROFILE -> InstagramAction.TAP_FOLLOW
+            InstagramScreen.ACCOUNTS -> InstagramAction.TAP_ROW
+            InstagramScreen.SEARCH_RESULTS ->
+                if (!accountsTapped) InstagramAction.TAP_ACCOUNTS
+                else InstagramAction.TAP_ROW
+            InstagramScreen.EXPLORE_GRID ->
+                if (!submitted) InstagramAction.SUBMIT_SEARCH
+                else if (!accountsTapped) InstagramAction.TAP_ACCOUNTS
+                else InstagramAction.TAP_ROW
+            InstagramScreen.UNKNOWN -> InstagramAction.BACK_AND_RETRY
+        }
+    }
+
+    // ------------------------------------------- confirmation resume
+    // Bug (19 Dec 03:21): WhatsApp draft typed, user switched to the
+    // MACHI app to accept the confirmation, then the flow searched
+    // for the Send button on the MACHI screen and said "Send button
+    // theriyala, neeye press pannu". Rule: a confirmation is answered
+    // wherever the user is; on "yes" MACHI itself returns to the app
+    // the task was in and finishes the job. Never tell the user to
+    // do the step MACHI was asked to do.
+
+    enum class ResumeAction { STAY, RELAUNCH_TARGET }
+
+    /**
+     * After a yes/choice, must we relaunch the task's app?
+     * [capturedPkg] = foreground package when the question was asked,
+     * [currentPkg] = foreground now, [ownPkg] = MACHI itself.
+     * Relaunch only when the task was in a real other app and the
+     * screen has since changed (user switched to MACHI / elsewhere).
+     */
+    fun decideConfirmResume(
+        capturedPkg: String,
+        currentPkg: String,
+        ownPkg: String
+    ): ResumeAction {
+        val captured = capturedPkg.trim()
+        val current = currentPkg.trim()
+        if (captured.isEmpty() || captured == ownPkg) return ResumeAction.STAY
+        // System surfaces (permission dialog, recents, launcher)
+        // report their own packages; still return to the task app.
+        return if (current == captured) ResumeAction.STAY
+        else ResumeAction.RELAUNCH_TARGET
+    }
+
+    enum class SendAction {
+        TAP_SEND, RETYPE_DRAFT, REOPEN_CHAT, RELAUNCH_APP,
+        BACK_AND_RETRY, GIVE_UP
+    }
+
+    const val MAX_SEND_ATTEMPTS = 4
+
+    /**
+     * Next step to actually send a confirmed WhatsApp message.
+     * [foreground] = WhatsApp is the current package,
+     * [draftPresent] = message box still holds the confirmed text,
+     * [sendVisible] = exact Send button on screen.
+     */
+    fun decideWhatsAppSend(
+        state: WhatsAppScreen,
+        attempt: Int,
+        foreground: Boolean,
+        draftPresent: Boolean,
+        sendVisible: Boolean
+    ): SendAction {
+        if (attempt >= MAX_SEND_ATTEMPTS) return SendAction.GIVE_UP
+        if (!foreground) return SendAction.RELAUNCH_APP
+        return when (state) {
+            WhatsAppScreen.CHAT_OPEN -> when {
+                draftPresent && sendVisible -> SendAction.TAP_SEND
+                // Draft lost (app restarted / chat reopened empty):
+                // type the confirmed text again, then send.
+                !draftPresent -> SendAction.RETYPE_DRAFT
+                // Draft there but Send not visible yet (keyboard /
+                // layout settling): brief wait via retry, then tap.
+                else -> SendAction.TAP_SEND
+            }
+            WhatsAppScreen.PROFILE_POPUP -> SendAction.BACK_AND_RETRY
+            WhatsAppScreen.SEARCH_RESULTS,
+            WhatsAppScreen.CHAT_LIST -> SendAction.REOPEN_CHAT
+            WhatsAppScreen.UNKNOWN -> SendAction.BACK_AND_RETRY
         }
     }
 
