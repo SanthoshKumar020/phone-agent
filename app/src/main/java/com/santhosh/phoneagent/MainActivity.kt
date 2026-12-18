@@ -99,7 +99,7 @@ class MainActivity : Activity() {
         root.addView(statusView)
 
         root.addView(bigButton("1. Mic permission kodu") {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO,Manifest.permission.CALL_PHONE,Manifest.permission.READ_CONTACTS), 1)
         })
         root.addView(bigButton("2. Accessibility ON pannu") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -114,7 +114,7 @@ class MainActivity : Activity() {
             )
         })
         root.addView(bigButton("▶ Start MACHI (Hey Machi)") {
-            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.POST_NOTIFICATIONS),2); startForegroundService(Intent(this,MachiService::class.java)); Toast.makeText(this,"MACHI standby. Hey Machi sollu!",Toast.LENGTH_LONG).show()
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.POST_NOTIFICATIONS,android.Manifest.permission.CALL_PHONE,android.Manifest.permission.READ_CONTACTS),2); startForegroundService(Intent(this,MachiService::class.java)); Toast.makeText(this,"MACHI standby. Hey Machi sollu!",Toast.LENGTH_LONG).show()
         })
         root.addView(bigButton("🎤 Ippo pesu (test command)") {
             voice.speak("Sollu machi")

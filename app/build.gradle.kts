@@ -11,8 +11,8 @@ android {
         applicationId = "com.santhosh.phoneagent"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 8
+        versionName = "4.4-tanglish-harness"
     }
 
     buildTypes {

@@ -16,6 +16,8 @@ object LlmParser {
     fun parse(ctx: Context, utterance: String): AgentCommand? {
         val key = Prefs.apiKey(ctx)
         if (key.isEmpty()) return null
+        val route = LlmRouter.route(utterance, Prefs.llmModel(ctx))
+        LogBus.log("LLM route: ${route.model} (${route.reason})")
         return try {
             val prompt = """
                 Convert this Tanglish/English phone voice command to JSON only, no explanation.
@@ -24,6 +26,10 @@ object LlmParser {
                 {"type":"whatsapp","contact":"Sopna","message":"hi"}
                 {"type":"zomato","dish":"dosa"}
                 {"type":"chatgpt","question":"how to cook idly"}
+                {"type":"app_task","app":"instagram","entity":"VJ Siddhu vlogs","action":"follow"}
+                {"type":"app_task","app":"youtube","entity":"channel name","action":"subscribe"}
+                {"type":"app_flow","app":"Notes","tap":"plus","text":"hi machi"}
+                {"type":"app_flow","app":"Gmail","read_recent":true}
                 {"type":"tap","text":"Search"}
                 {"type":"type","text":"hello"}
                 {"type":"scroll_down"} {"type":"scroll_up"} {"type":"back"} {"type":"home"}
@@ -79,6 +85,23 @@ object LlmParser {
                 "reminder" -> AgentCommand.Reminder(j.optString("text"),j.optLong("minutes",60))
                 "search" -> AgentCommand.WebSearch(j.optString("query"))
                 "briefing" -> AgentCommand.Briefing
+                "app_task" -> {
+                    val app = AppLauncher.canonicalApp(j.optString("app"))
+                    val action = try {
+                        CanonicalAction.valueOf(
+                            j.optString("action").uppercase())
+                    } catch (_: Exception) { null }
+                    if (app != null && action != null) {
+                        AgentCommand.AppTask(
+                            app, j.optString("entity").ifBlank { null },
+                            action)
+                    } else null
+                }
+                "app_flow" -> AgentCommand.AppFlow(
+                    j.optString("app"),
+                    tapTarget = j.optString("tap").ifBlank { null },
+                    typeText = j.optString("text").ifBlank { null },
+                    readRecent = j.optBoolean("read_recent", false))
                 else -> null
             }
         } catch (e: Exception) {

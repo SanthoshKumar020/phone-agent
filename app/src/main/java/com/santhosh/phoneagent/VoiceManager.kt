@@ -299,7 +299,7 @@ class VoiceManager(private val ctx: Context) {
                     return
                 }
                 val msg = when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH -> "Puriyala machi, marupadiyum sollu"
+                    SpeechRecognizer.ERROR_NO_MATCH -> "Voice clear-a kekala machi. Marupadiyum sollu, illa type pannidu — example: Instagram la VJ Siddhu vlogs ah follow pannu"
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Onnum kekala, marupadiyum sollu"
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission illa"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
@@ -316,7 +316,7 @@ class VoiceManager(private val ctx: Context) {
                 if (s.owner == MicOwner.LISTEN) {
                     LogBus.log("Heard: $best  (alts: ${list?.drop(1)?.joinToString(" | ")})")
                 }
-                if (best.isEmpty()) finishWithError(s, "Puriyala machi, marupadiyum sollu")
+                if (best.isEmpty()) finishWithError(s, "Voice clear-a kekala machi. Marupadiyum sollu, illa type pannidu — example: Instagram la VJ Siddhu vlogs ah follow pannu")
                 else finishWithResult(s, best)
             }
             override fun onPartialResults(partialResults: Bundle?) {

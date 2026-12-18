@@ -40,6 +40,8 @@ object Security{
    is AgentCommand.LaptopCommand,is AgentCommand.ShareText->Risk.MEDIUM
    is AgentCommand.TypeText->if(isSensitive(cmd.text))Risk.NEVER else Risk.MEDIUM
    is AgentCommand.MemoryForget->Risk.MEDIUM
+   is AgentCommand.AppTask->if(cmd.action.isUndoToggle)Risk.MEDIUM else Risk.LOW
+   is AgentCommand.AppFlow->if(cmd.typeText!=null&&isSensitive(cmd.typeText))Risk.NEVER else Risk.LOW
    else->Risk.LOW}
  fun needsConfirm(cmd:AgentCommand)=risk(cmd)==Risk.MEDIUM||risk(cmd)==Risk.HIGH
 }

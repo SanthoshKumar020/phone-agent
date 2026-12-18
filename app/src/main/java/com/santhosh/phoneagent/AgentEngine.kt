@@ -192,7 +192,11 @@ class AgentEngine(
             return
         }
         if (busy) {
-            voice.speak("Oru nimisham machi, velai nadakkudhu")
+            val queued = TaskQueue.enqueue(ctx, utterance)
+            voice.speak(
+                "Velai nadakkudhu machi, queue la sethiten ($queued). " +
+                    "Mudinjadhum adhu seiven"
+            )
             return
         }
         busy = true
@@ -212,7 +216,23 @@ class AgentEngine(
                     LogBus.log("Speculative partial hit: tree/contact cache warm")
                 }
                 LogBus.log("Command: $cmd")
-                val clarification = Brain.clarification(cmd)
+                val review = ReviewBoard.review(cmd)
+                LogBus.log("Plan: ${review.planner}")
+                LogBus.log("Review: safety=${review.safety} verifier=${review.verifier}")
+                TaskContext.remember(utterance, cmd)
+                val verdict = GovernanceGate.evaluate(cmd)
+                AuditLog.record(ctx, Brain.describe(cmd), verdict.name)
+                if (cmd is AgentCommand.Unknown ||
+                    cmd is AgentCommand.Clarify
+                ) {
+                    FailureJournal.record(ctx, utterance,
+                        Brain.describe(cmd))
+                }
+                val clarification = if (verdict == GateVerdict.DENY) {
+                    GovernanceGate.denyText(cmd)
+                } else {
+                    Brain.clarification(cmd)
+                }
                 if (clarification != null) {
                     voice.speak(clarification)
                     MemoryManager.history(ctx, utterance, clarification)
@@ -231,7 +251,13 @@ class AgentEngine(
             } finally {
                 // Only the current generation may clear busy; a stopped
                 // run unwinding late must not unblock a newer command.
-                if (generation.get() == gen) busy = false
+                if (generation.get() == gen) {
+                    busy = false
+                    // Drain the task queue in order (SanRemes queue).
+                    TaskQueue.dequeue(ctx)?.let { next ->
+                        main.post { handleUtterance(next) }
+                    }
+                }
             }
         }
         currentFuture = task
@@ -532,17 +558,47 @@ class AgentEngine(
                 }
             }
             is AgentCommand.OpenApp -> {
-                voice.speak("${cmd.appName} open pandren")
-                if (AppLauncher.openApp(ctx, cmd.appName)) {
-                    pushUndo("open ${cmd.appName}") {
-                        AgentAccessibilityService.instance?.home() == true
-                    }
-                    settle(2500)
+                val canonical = AppLauncher.canonicalApp(cmd.appName)
+                if (canonical != null &&
+                    !AppLauncher.isInstalled(ctx, canonical)
+                ) {
+                    offerAppChoices(canonical, null, CanonicalAction.OPEN)
                 } else {
-                    voice.speak("${cmd.appName} app kandupidikka mudiyala machi")
+                    voice.speak("${cmd.appName} open pandren")
+                    if (AppLauncher.openApp(ctx, cmd.appName)) {
+                        pushUndo("open ${cmd.appName}") {
+                            AgentAccessibilityService.instance?.home() == true
+                        }
+                        settle(2500)
+                    } else {
+                        offerUnknownAppChoices(cmd.appName)
+                    }
                 }
             }
             is AgentCommand.WhatsAppMessage -> whatsApp(cmd.contact, cmd.message)
+            is AgentCommand.AppTask -> appTask(cmd)
+            is AgentCommand.AppFlow -> appFlow(cmd)
+            is AgentCommand.ListSkills -> voice.speak(SkillRegistry.spoken())
+            is AgentCommand.RepeatLast -> {
+                val last = TaskContext.lastUtterance
+                if (last.isBlank() ||
+                    CommandParser.parse(last) is AgentCommand.RepeatLast
+                ) {
+                    voice.speak(
+                        "Continue panna onnum illa machi. Enna seiyanum " +
+                            "nu sollu, example 'YouTube open pannu'"
+                    )
+                } else {
+                    voice.speak("Seri machi, adhaye marupadiyum pandren")
+                    execute(CommandParser.parse(last), routineDepth)
+                }
+            }
+            is AgentCommand.ModeSwitch -> {
+                MemoryManager.setPref(ctx, "mode", cmd.mode.name)
+                PrivacyLog.record(ctx, "mode_switch", cmd.mode.display)
+                voice.speak(cmd.mode.spoken())
+            }
+            is AgentCommand.Clarify -> clarify(cmd)
             is AgentCommand.YouTubePlay -> youTubePlay(cmd.query, cmd.recent, cmd.channel)
             is AgentCommand.ZomatoOrder -> zomato(cmd.dish)
             is AgentCommand.ChatGptAsk -> chatGpt(cmd.question)
@@ -579,16 +635,7 @@ class AgentEngine(
                 execute(part, routineDepth)
                 if (index < cmd.parts.lastIndex) settle(1200)
             }
-            is AgentCommand.CallContact -> {
-                val resolved = resolveContact(cmd.name) ?: return
-                if (confirm("${resolved.name} ku call pannava machi?")) {
-                    PhoneActions.call(ctx, resolved.phone ?: resolved.name)
-                    pushUndo("call ${resolved.name}") {
-                        AgentAccessibilityService.instance?.back() == true
-                    }
-                    voice.speak("Dialer open panniten, call button neeye press pannu")
-                } else voice.speak("Seri machi, call pannala")
-            }
+            is AgentCommand.CallContact -> callContact(cmd.name)
             is AgentCommand.Reminder -> {
                 val at = System.currentTimeMillis() + cmd.minutesFromNow * 60000
                 val r = MemoryManager.addReminder(ctx, cmd.text, at)
@@ -605,9 +652,13 @@ class AgentEngine(
                 voice.speak("Website open pandren")
             }
             is AgentCommand.WebSearch -> {
+                LogBus.log("Browser plan: " +
+                    BrowserPatterns.plan(cmd.query).joinToString(" -> ") { it.name })
                 PhoneActions.webSearch(ctx, cmd.query)
                 pushUndo("web search") { AgentAccessibilityService.instance?.back() == true }
                 voice.speak("${cmd.query} search pandren")
+                settle(2500, quietMs = 200)
+                AgentAccessibilityService.instance?.let { dismissSafePopups(it) }
             }
             is AgentCommand.Briefing -> voice.speak(Briefing.briefing(ctx))
             is AgentCommand.Weather -> voice.speak(Briefing.weather(MemoryManager.pref(ctx,"city","Chennai")))
@@ -658,7 +709,8 @@ class AgentEngine(
             }
             is AgentCommand.ShareText -> {if(confirm("Share pannava machi?"))PhoneActions.share(ctx,cmd.text)}
             is AgentCommand.Unknown -> {
-                voice.speak("Puriyala machi. WhatsApp message, Zomato order, ChatGPT kelvi, illa app open nu sollu")
+                // Never a bare "Puriyala": echo + options + examples.
+                voice.speak(CanonicalIntent.unknownClarify(cmd.raw))
             }
         }
     }
@@ -738,6 +790,832 @@ class AgentEngine(
         else voice.speak("Screen la irukku: " + texts.joinToString(", "))
     }
 
+    // ------------------------------------------- canonical app tasks
+    // Instagram follow/like, YouTube subscribe/like, generic
+    // app+entity+action. Toggle safety: read Following/Subscribed/
+    // Liked state BEFORE tapping — tapping again would undo it.
+    // Popup/stuck recovery runs before task logic every step, and a
+    // missing app offers Play Store / web / cancel, never a dead end.
+
+    private fun clarify(cmd: AgentCommand.Clarify) {
+        if (cmd.options.isEmpty()) {
+            voice.speak(cmd.question)
+            return
+        }
+        val picked = listenChoice(cmd.question, cmd.options)
+        val app = picked?.let { AppLauncher.canonicalApp(cmd.options[it]) }
+        val action = cmd.pendingAction
+        if (app != null && action != null && !cmd.pendingEntity.isNullOrBlank()) {
+            execute(AgentCommand.AppTask(app, cmd.pendingEntity, action))
+        } else if (picked != null) {
+            voice.speak(
+                "Seri machi, ${cmd.options[picked]}. Peru sollu, " +
+                    "illa type pannidu, naan continue panren"
+            )
+        } else {
+            voice.speak(
+                "Seri machi, task nyabagam vechirukken: '${cmd.heard}'. " +
+                    "Eppo venum naalum marupadiyum sollu, illa type pannidu"
+            )
+        }
+    }
+
+    /** App not installed: 1) Play Store 2) web fallback 3) cancel. */
+    private fun offerAppChoices(
+        app: CanonicalApp,
+        entity: String?,
+        action: CanonicalAction?
+    ) {
+        val options = listOf("Play Store install", "Website", "Cancel")
+        val picked = listenChoice(
+            CanonicalIntent.appMissingQuestion(app, entity), options
+        )
+        when (picked) {
+            0 -> {
+                AppLauncher.openPlayStore(ctx, app)
+                PrivacyLog.record(ctx, "app_missing_play_store", app.display)
+                voice.speak(
+                    "Play Store open panniten machi. Install mudinjadhum " +
+                        "'${app.display} la ${entity ?: ""} ${action?.tanglish ?: ""} pannu' " +
+                        "nu marupadiyum sollu, continue panren"
+                )
+            }
+            1 -> {
+                AppLauncher.openUrl(ctx, app.webUrl(entity, action))
+                PrivacyLog.record(ctx, "app_missing_web", app.display)
+                voice.speak(
+                    if (app == CanonicalApp.WHATSAPP)
+                        "WhatsApp website open pandren machi, QR login neeye " +
+                            "pannanum. Message anupuradhu confirm pannitu dhaan"
+                    else "${app.display} website open pandren machi"
+                )
+            }
+            else -> voice.speak("Seri machi, cancel panniten")
+        }
+    }
+
+    private fun offerUnknownAppChoices(appName: String) {
+        val options = listOf("Play Store search", "Google search", "Cancel")
+        val picked = listenChoice(
+            "Machi, '$appName' app phone la kandupidikka mudiyala. " +
+                "1) Play Store la thedava? 2) Google la thedava? " +
+                "3) Vendam, cancel pannidu. Number sollu.",
+            options
+        )
+        when (picked) {
+            0 -> {
+                AppLauncher.openPlayStoreSearch(ctx, appName)
+                voice.speak("Play Store la $appName theduren machi")
+            }
+            1 -> {
+                PhoneActions.webSearch(ctx, "$appName app")
+                voice.speak("Google la $appName theduren machi")
+            }
+            else -> voice.speak("Seri machi, cancel panniten")
+        }
+    }
+
+    /**
+     * Popup layer, checked before task logic: dismiss only exact
+     * safe labels (Not now/Later/Skip/…), never Allow/Accept/Pay/
+     * Subscribe/Delete. Returns false on a login/OTP wall — the
+     * user does that step, then says continue.
+     */
+    private fun dismissSafePopups(s: AgentAccessibilityService): Boolean {
+        repeat(3) {
+            checkAlive()
+            val labels = s.screenTexts()
+            if (CanonicalIntent.isLoginWall(labels)) return false
+            val dismiss = CanonicalIntent.safeDismissLabel(labels)
+                ?: return true
+            LogBus.log("Popup dismiss: $dismiss")
+            if (!s.clickExactText(dismiss)) return true
+            settle(1200, quietMs = 120)
+        }
+        return true
+    }
+
+    /** Left-the-app catch-all: Back once, never reset the task. */
+    private fun ensureInApp(
+        s: AgentAccessibilityService,
+        app: CanonicalApp
+    ): Boolean {
+        val pkg = s.currentPackage()
+        if (pkg.isEmpty() || pkg == app.pkg ||
+            pkg.contains("systemui") || pkg.contains("launcher")
+        ) return true
+        LogBus.log("Left ${app.display} to $pkg, recovering")
+        recoverByBack(s, "left ${app.display}")
+        return s.currentPackage() == app.pkg
+    }
+
+    private fun appTask(cmd: AgentCommand.AppTask) {
+        val app = cmd.app
+        val entity = cmd.entity?.takeIf { it.isNotBlank() }
+        if (!AppLauncher.isInstalled(ctx, app)) {
+            offerAppChoices(app, entity, cmd.action)
+            return
+        }
+        val s = svc() ?: return
+        voice.speak(
+            CanonicalTask(app, entity, cmd.action, confidence = 0.95).echo()
+        )
+        if (!AppLauncher.launchByPackage(ctx, app.pkg)) {
+            offerAppChoices(app, entity, cmd.action)
+            return
+        }
+        waitForPackage(app.pkg, 10000)
+        settle(1500, quietMs = 150)
+        checkAlive()
+        if (!dismissSafePopups(s)) {
+            voice.speak(
+                "Puriyudhu machi, aana ${app.display} login kekudhu. " +
+                    "Neeye login pannidu, mudinjadhum marupadiyum sollu, " +
+                    "naan ${cmd.action.tanglish} pannidren"
+            )
+            return
+        }
+        ensureInApp(s, app)
+        when (app) {
+            CanonicalApp.INSTAGRAM -> instagramTask(s, entity, cmd.action)
+            CanonicalApp.YOUTUBE -> youTubeSocialTask(s, entity, cmd.action)
+            else -> genericAppTask(s, app, entity, cmd.action)
+        }
+    }
+
+    /**
+     * In-app search: tap the Search entry, type the entity into the
+     * strict search field only, submit. False = no search field
+     * (caller reports with options, never types into a wrong field).
+     */
+    private fun searchInApp(
+        s: AgentAccessibilityService,
+        entity: String
+    ): Boolean {
+        if (!s.hasEditableStrict(listOf("search"))) {
+            clickAnyOfWhenReady(
+                s,
+                listOf("Search", "Search and explore", "Explore",
+                    "Search\u2026"),
+                2500
+            )
+            checkAlive()
+            s.waitForEditableStrict(listOf("search"), 2500) { alive() }
+            checkAlive()
+        }
+        if (!s.typeIntoFieldStrict(entity, listOf("search"))) return false
+        checkAlive()
+        settle(1200, quietMs = 150)
+        checkAlive()
+        return true
+    }
+
+    /**
+     * Open the entity's result row: exact-title text-area tap first
+     * (never the avatar), else numbered choice among top matches.
+     */
+    private fun openEntityResult(
+        s: AgentAccessibilityService,
+        entity: String
+    ): Boolean {
+        if (s.waitForExactText(entity, 4000) { alive() }) {
+            checkAlive()
+            if (s.clickChatRowTextArea(entity, 0)) {
+                settle(1800, quietMs = 150)
+                checkAlive()
+                return true
+            }
+        }
+        checkAlive()
+        // Closest matches: labels containing every entity token.
+        val tokens = CanonicalIntent.normalize(entity).split(" ")
+            .filter { it.length > 1 }
+        val candidates = s.screenTexts()
+            .filter { label ->
+                val n = CanonicalIntent.normalize(label)
+                label.length in 2..60 && tokens.isNotEmpty() &&
+                    tokens.all { n.contains(it) } &&
+                    CanonicalIntent.normalize(label) !=
+                        CanonicalIntent.normalize(entity)
+            }
+            .distinct().take(3)
+        if (candidates.isEmpty()) return false
+        if (candidates.size == 1) {
+            return s.clickChatRowTextArea(candidates[0], 0).also {
+                if (it) settle(1800, quietMs = 150)
+            }
+        }
+        val question = buildString {
+            append("Machi, ${candidates.size} result theriyudhu: ")
+            candidates.forEachIndexed { i, c -> append("${i + 1} $c. ") }
+            append("Endha number nu sollu")
+        }
+        val picked = listenChoice(question, candidates) ?: return false
+        val ok = s.clickChatRowTextArea(candidates[picked], 0)
+        if (ok) settle(1800, quietMs = 150)
+        checkAlive()
+        return ok
+    }
+
+    /**
+     * Toggle-safe follow/subscribe/like (+ explicit undo variants).
+     * Already in the desired state -> report, NEVER tap. Undo ->
+     * confirm first, then tap through the confirmation sheet.
+     * Verifies the state actually changed; one Back-and-retry.
+     */
+    private fun toggleAction(
+        s: AgentAccessibilityService,
+        app: CanonicalApp,
+        entity: String?,
+        action: CanonicalAction
+    ): Boolean {
+        dismissSafePopups(s)
+        val decision = CanonicalIntent.toggleDecision(action, s.screenTexts())
+        LogBus.log("Toggle $action on ${app.display}: $decision")
+        when (decision) {
+            CanonicalIntent.ToggleDecision.ALREADY_DONE -> {
+                voice.speak(CanonicalIntent.alreadyDoneText(app, entity, action))
+                return true
+            }
+            CanonicalIntent.ToggleDecision.NOT_FOUND -> {
+                voice.speak(
+                    "${action.tanglish} button theriyala machi. Screen paathu " +
+                        "neeye tap pannidu, illa marupadiyum sollu naan retry panren"
+                )
+                return false
+            }
+            CanonicalIntent.ToggleDecision.CONFIRM_UNDO -> {
+                val who = entity ?: app.display
+                if (!confirm("$who ah ${action.tanglish} pannava machi? Confirm pannu")) {
+                    voice.speak("Seri machi, apdiye vechirukken")
+                    return true
+                }
+                checkAlive()
+                val tapped = when (action) {
+                    CanonicalAction.UNFOLLOW ->
+                        s.clickExactAnyOf(listOf("Following", "Requested"))
+                    CanonicalAction.UNSUBSCRIBE ->
+                        s.clickExactAnyOf(listOf("Subscribed", "Unsubscribe"))
+                    else -> s.clickExactAnyOf(listOf("Liked", "Unlike")) ||
+                        s.clickText("Unlike")
+                }
+                if (!tapped) {
+                    voice.speak("Button theriyala machi, neeye paathu pannidu")
+                    return false
+                }
+                settle(1500, quietMs = 150)
+                checkAlive()
+                // Confirmation sheet (Unfollow / Unsubscribe / Remove).
+                s.clickExactAnyOf(
+                    listOf("Unfollow", "Unsubscribe", "Remove", "Yes, unfollow")
+                )
+                settle(1500, quietMs = 150)
+                checkAlive()
+                PrivacyLog.record(ctx, "toggle_undo", "${app.display} $action")
+                voice.speak("${action.tanglish} panniten machi")
+                return true
+            }
+            CanonicalIntent.ToggleDecision.TAP -> Unit
+        }
+        val label = when (action) {
+            CanonicalAction.FOLLOW -> "Follow"
+            CanonicalAction.SUBSCRIBE -> "Subscribe"
+            else -> "Like"
+        }
+        val tapped = if (action == CanonicalAction.LIKE) {
+            s.clickExactText("Like") || s.clickText("Like")
+        } else {
+            s.clickExactText(label)
+        }
+        if (!tapped) {
+            voice.speak("$label button tap panna mudiyala machi")
+            return false
+        }
+        val verified = s.waitUntil(3500, { alive() }) {
+            CanonicalIntent.toggleDecision(action, s.screenTexts()) ==
+                CanonicalIntent.ToggleDecision.ALREADY_DONE
+        }
+        checkAlive()
+        if (!verified) {
+            // Popup may have eaten the tap: dismiss and re-read once.
+            dismissSafePopups(s)
+            val now = CanonicalIntent.toggleDecision(action, s.screenTexts())
+            if (now != CanonicalIntent.ToggleDecision.ALREADY_DONE) {
+                voice.speak(
+                    "$label tap panniten machi, aana confirm aagala. " +
+                        "Screen paaru, marupadiyum tap panna maaten"
+                )
+                return false
+            }
+        }
+        PrivacyLog.record(ctx, "toggle", "${app.display} $action")
+        pushUndo("${action.tanglish} ${entity ?: app.display}") { false }
+        voice.speak(
+            when (action) {
+                CanonicalAction.FOLLOW ->
+                    "${entity ?: app.display} ah follow panniten machi"
+                CanonicalAction.SUBSCRIBE ->
+                    "${entity ?: app.display} ku subscribe panniten machi"
+                else -> "Like panniten machi"
+            }
+        )
+        return true
+    }
+
+    private fun instagramTask(
+        s: AgentAccessibilityService,
+        entity: String?,
+        action: CanonicalAction
+    ) {
+        if (entity == null) {
+            voice.speak("Instagram open panniten machi")
+            return
+        }
+        if (!searchInApp(s, entity)) {
+            voice.speak(
+                "Instagram search box theriyala machi. Neeye search open " +
+                    "pannidu, illa marupadiyum sollu retry panren"
+            )
+            return
+        }
+        if (!openEntityResult(s, entity)) {
+            voice.speak(
+                "$entity Instagram la kidaikala machi. Peru spelling " +
+                    "check panni marupadiyum sollu, illa type pannidu"
+            )
+            return
+        }
+        dismissSafePopups(s)
+        ensureInApp(s, CanonicalApp.INSTAGRAM)
+        when (action) {
+            CanonicalAction.SEARCH, CanonicalAction.OPEN ->
+                voice.speak("$entity page open panniten machi")
+            CanonicalAction.FOLLOW, CanonicalAction.UNFOLLOW ->
+                toggleAction(s, CanonicalApp.INSTAGRAM, entity, action)
+            CanonicalAction.LIKE, CanonicalAction.UNLIKE -> {
+                // Like button on profile? No — open the first post,
+                // then toggle-safe like. Already-liked never re-taps.
+                if (CanonicalIntent.toggleDecision(
+                        action, s.screenTexts()
+                    ) == CanonicalIntent.ToggleDecision.NOT_FOUND
+                ) {
+                    if (!openFirstGridPost(s)) {
+                        voice.speak(
+                            "$entity page la post open panna mudiyala machi, " +
+                                "neeye oru post tap pannidu apram 'like pannu' nu sollu"
+                        )
+                        return
+                    }
+                }
+                toggleAction(s, CanonicalApp.INSTAGRAM, entity, action)
+            }
+            else -> voice.speak("$entity page open panniten machi")
+        }
+    }
+
+    /** Tap the first large square grid post below the profile header. */
+    private fun openFirstGridPost(s: AgentAccessibilityService): Boolean {
+        val width = s.screenWidthPx()
+        val post = s.screenNodes()
+            .filter { node ->
+                node.clickable && !node.editable &&
+                    node.width >= width * 0.28 &&
+                    node.height >= width * 0.28 &&
+                    node.top > width * 0.45 &&
+                    !RecoveryLogic.isAvatarLike(node, width)
+            }
+            .sortedWith(compareBy({ it.top }, { it.left }))
+            .firstOrNull() ?: return false
+        LogBus.log("Tap first grid post at (${post.centerX},${post.centerY})")
+        if (!s.tapAt(post.centerX.toFloat(), post.centerY.toFloat())) {
+            return false
+        }
+        settle(2000, quietMs = 150)
+        checkAlive()
+        dismissSafePopups(s)
+        return CanonicalIntent.toggleDecision(
+            CanonicalAction.LIKE, s.screenTexts()
+        ) != CanonicalIntent.ToggleDecision.NOT_FOUND
+    }
+
+    private fun youTubeSocialTask(
+        s: AgentAccessibilityService,
+        entity: String?,
+        action: CanonicalAction
+    ) {
+        if (entity == null) {
+            voice.speak("YouTube open panniten machi")
+            return
+        }
+        if (!searchInApp(s, entity)) {
+            voice.speak("YouTube search box theriyala machi, marupadiyum sollu")
+            return
+        }
+        // Submit the search (IME enter, else exact suggestion tap).
+        if (!s.imeEnterStrict(listOf("search"))) {
+            s.waitForExactText(entity, 2500) { alive() }
+            s.clickExactText(entity)
+        }
+        checkAlive()
+        s.waitForAnyText(
+            listOf("Filters", "All", "Videos", "View channel", entity),
+            5000
+        ) { alive() }
+        checkAlive()
+        settle(1200, quietMs = 150)
+        checkAlive()
+        dismissSafePopups(s)
+        when (action) {
+            CanonicalAction.SEARCH, CanonicalAction.OPEN ->
+                voice.speak("$entity YouTube la thediten machi")
+            CanonicalAction.SUBSCRIBE, CanonicalAction.UNSUBSCRIBE,
+            CanonicalAction.FOLLOW, CanonicalAction.UNFOLLOW -> {
+                val subscribeAction =
+                    if (action == CanonicalAction.UNFOLLOW ||
+                        action == CanonicalAction.UNSUBSCRIBE
+                    ) CanonicalAction.UNSUBSCRIBE
+                    else CanonicalAction.SUBSCRIBE
+                // Open the channel page first so the Subscribe state
+                // read belongs to THIS channel, not a results card.
+                val opened = s.clickExactText("View channel") ||
+                    (s.waitForExactText(entity, 3000) { alive() } &&
+                        s.clickChatRowTextArea(entity, 0))
+                checkAlive()
+                if (opened) {
+                    settle(2000, quietMs = 150)
+                    checkAlive()
+                    dismissSafePopups(s)
+                }
+                toggleAction(s, CanonicalApp.YOUTUBE, entity, subscribeAction)
+            }
+            CanonicalAction.LIKE, CanonicalAction.UNLIKE -> {
+                // Play the first video, then toggle-safe like.
+                if (!playYouTubeWithRecovery(s, entity, channel = false)) {
+                    voice.speak(
+                        "Video play panna mudiyala machi, screen paathu " +
+                            "select pannu apram 'like pannu' nu sollu"
+                    )
+                    return
+                }
+                settle(1500, quietMs = 150)
+                checkAlive()
+                dismissSafePopups(s)
+                toggleAction(s, CanonicalApp.YOUTUBE, entity, action)
+            }
+            else -> voice.speak("$entity YouTube la thediten machi")
+        }
+    }
+
+    private fun genericAppTask(
+        s: AgentAccessibilityService,
+        app: CanonicalApp,
+        entity: String?,
+        action: CanonicalAction
+    ) {
+        if (entity == null) {
+            voice.speak("${app.display} open panniten machi")
+            return
+        }
+        if (!searchInApp(s, entity)) {
+            voice.speak(
+                "${app.display} open panniten machi, search box theriyala. " +
+                    "Neeye $entity thedidu, illa marupadiyum sollu"
+            )
+            return
+        }
+        if (!s.imeEnterStrict(listOf("search"))) {
+            s.waitForExactText(entity, 2000) { alive() }
+            s.clickExactText(entity)
+        }
+        checkAlive()
+        settle(1800, quietMs = 150)
+        checkAlive()
+        dismissSafePopups(s)
+        ensureInApp(s, app)
+        when (action) {
+            CanonicalAction.SEARCH ->
+                voice.speak("${app.display} la $entity thediten machi")
+            CanonicalAction.OPEN, CanonicalAction.PLAY -> {
+                if (openEntityResult(s, entity)) {
+                    voice.speak("$entity open panniten machi")
+                } else {
+                    voice.speak(
+                        "$entity results vandhirukku machi, screen paathu " +
+                            "select pannu, illa number sollu"
+                    )
+                }
+            }
+            CanonicalAction.FOLLOW, CanonicalAction.UNFOLLOW,
+            CanonicalAction.LIKE, CanonicalAction.UNLIKE,
+            CanonicalAction.SUBSCRIBE, CanonicalAction.UNSUBSCRIBE -> {
+                openEntityResult(s, entity)
+                dismissSafePopups(s)
+                toggleAction(s, app, entity, action)
+            }
+            else -> voice.speak("${app.display} la $entity thediten machi")
+        }
+    }
+
+    // ------------------------------------------------------------- call
+    // Resolve contact/number, confirm once, then MACHI places the
+    // call itself: ACTION_CALL with CALL_PHONE permission, else
+    // dialer + automatic call-button tap. Never "neeye press pannu".
+
+    private fun callContact(spoken: String) {
+        val directNumber = spoken.takeIf { CallLogic.isCallableNumber(it) }
+        val resolved = if (directNumber != null) {
+            ResolvedContact(directNumber, directNumber)
+        } else {
+            resolveContact(spoken) ?: return
+        }
+        val number = resolved.phone?.takeIf { CallLogic.isCallableNumber(it) }
+            ?: spoken.takeIf { CallLogic.isCallableNumber(it) }
+        if (number == null) {
+            voice.speak(
+                "${resolved.name} oda number kidaikala machi. Contacts " +
+                    "permission kuduthirukkiya nu paaru, illa number-a " +
+                    "full-a sollu, naan call panren"
+            )
+            return
+        }
+        if (!confirm(
+                "${resolved.name} ku ${CallLogic.masked(number)} number ku " +
+                    "call pannava machi? Aama illa nu sollu"
+            )
+        ) {
+            voice.speak("Seri machi, call pannala")
+            return
+        }
+        checkAlive()
+        when (PhoneActions.callNumber(ctx, number)) {
+            CallLogic.CallPlan.DIRECT_CALL -> {
+                PrivacyLog.record(ctx, "call_direct", resolved.name)
+                voice.speak("${resolved.name} ku call pandren machi")
+            }
+            CallLogic.CallPlan.DIAL_AND_TAP -> {
+                // No CALL_PHONE permission: dialer is open with the
+                // number filled — tap the call button automatically.
+                settle(2000, quietMs = 150)
+                checkAlive()
+                val s = AgentAccessibilityService.instance
+                val tapped = s != null && tapDialCallButton(s)
+                if (tapped) {
+                    settle(2000, quietMs = 200)
+                    checkAlive()
+                    PrivacyLog.record(ctx, "call_dialer_tap", resolved.name)
+                    voice.speak("${resolved.name} ku call pandren machi")
+                } else {
+                    voice.speak(
+                        "Call permission illa machi, adhaan direct-a call " +
+                            "panna mudiyala. App settings la Phone " +
+                            "permission on pannidu, apram marupadiyum " +
+                            "'${resolved.name} ku call pannu' nu sollu"
+                    )
+                }
+            }
+            CallLogic.CallPlan.NO_NUMBER ->
+                voice.speak("Call panna mudiyala machi, number check panni sollu")
+        }
+        pushUndo("call ${resolved.name}") {
+            AgentAccessibilityService.instance?.back() == true
+        }
+    }
+
+    /** Tap the dialer's call button (label/desc/id, else bottom FAB). */
+    private fun tapDialCallButton(s: AgentAccessibilityService): Boolean {
+        repeat(3) { attempt ->
+            checkAlive()
+            val nodes = s.screenNodes().filter { !it.editable }
+            val button = nodes.filter { node ->
+                CallLogic.isCallButton(node.label, node.desc, node.resourceId)
+            }.sortedWith(
+                compareByDescending<RecoveryLogic.ScreenNode> { it.clickable }
+                    .thenByDescending { it.centerY }
+            ).firstOrNull()
+            if (button != null) {
+                LogBus.log(
+                    "Auto-tap dial call button at " +
+                        "(${button.centerX},${button.centerY}) attempt $attempt"
+                )
+                if (s.tapAt(button.centerX.toFloat(), button.centerY.toFloat())) {
+                    return true
+                }
+            }
+            // Unlabelled round FAB bottom-centre/right = call button.
+            val width = s.screenWidthPx()
+            val fab = nodes.filter { node ->
+                node.clickable && node.label.isBlank() && node.desc.isBlank() &&
+                    node.width in (width * 0.10).toInt()..(width * 0.32).toInt() &&
+                    node.height in (width * 0.10).toInt()..(width * 0.32).toInt() &&
+                    node.centerX > width * 0.35
+            }.maxByOrNull { it.centerY }
+            if (fab != null &&
+                s.tapAt(fab.centerX.toFloat(), fab.centerY.toFloat())
+            ) {
+                LogBus.log("Auto-tap dial FAB at (${fab.centerX},${fab.centerY})")
+                return true
+            }
+            settle(1200, quietMs = 150)
+        }
+        return false
+    }
+
+    // -------------------------------------- generic multi-step flow
+    // Open app -> tap plus/new/compose/search icon -> type text, or
+    // open app -> read recent mail/notes aloud. Common-sense Notes
+    // and Gmail handling; any app name resolves by launcher label.
+
+    private fun appFlow(cmd: AgentCommand.AppFlow) {
+        val names = when (cmd.appName.lowercase()) {
+            "notes" -> listOf("Notes", "Keep", "Google Keep", "Note")
+            "keep" -> listOf("Keep", "Google Keep", "Notes")
+            "gmail" -> listOf("Gmail")
+            else -> listOf(cmd.appName)
+        }
+        voice.speak("${cmd.appName} open pandren machi")
+        val launched = names.any { AppLauncher.openApp(ctx, it) }
+        if (!launched) {
+            val canonical = AppLauncher.canonicalApp(cmd.appName)
+            if (canonical != null) {
+                offerAppChoices(canonical, cmd.typeText, CanonicalAction.OPEN)
+            } else {
+                offerUnknownAppChoices(cmd.appName)
+            }
+            return
+        }
+        pushUndo("open ${cmd.appName}") {
+            AgentAccessibilityService.instance?.home() == true
+        }
+        settle(2500, quietMs = 150)
+        checkAlive()
+        val s = svc() ?: return
+        if (!dismissSafePopups(s)) {
+            voice.speak(
+                "${cmd.appName} login kekudhu machi. Neeye login pannidu, " +
+                    "mudinjadhum marupadiyum sollu, continue panren"
+            )
+            return
+        }
+        if (cmd.readRecent) {
+            readRecentScreen(s, cmd.appName)
+            return
+        }
+        if (cmd.tapTarget != null) {
+            if (clickIcon(s, cmd.tapTarget)) {
+                settle(1800, quietMs = 150)
+                checkAlive()
+                dismissSafePopups(s)
+            } else if (cmd.typeText == null) {
+                voice.speak(
+                    "${cmd.tapTarget} icon theriyala machi. Screen paathu " +
+                        "neeye tap pannidu, illa marupadiyum sollu retry panren"
+                )
+                return
+            } else {
+                LogBus.log("Icon '${cmd.tapTarget}' not found, trying type anyway")
+            }
+        }
+        val text = cmd.typeText ?: run {
+            voice.speak("${cmd.appName} ready machi")
+            return
+        }
+        if (isSensitive(text)) {
+            voice.speak("OTP password type panna maaten machi, neeye pannu")
+            return
+        }
+        s.waitForEditable(null, 3000) { alive() }
+        checkAlive()
+        if (s.typeIntoField(text)) {
+            pushUndo("type in ${cmd.appName}") {
+                AgentAccessibilityService.instance?.typeIntoField("") == true
+            }
+            PrivacyLog.record(ctx, "app_flow_type", cmd.appName)
+            voice.speak("${cmd.appName} la '$text' type panniten machi")
+        } else {
+            voice.speak(
+                "Type panna box theriyala machi. Plus/new icon neeye tap " +
+                    "pannidu, apram marupadiyum sollu, naan type panren"
+            )
+        }
+    }
+
+    /**
+     * Tap a described icon/button by label/description/resource-id
+     * synonyms (plus = New note/Create/Compose/FAB…). FAB fallback:
+     * an unlabelled clickable square in the bottom-right is the
+     * plus button in Notes/Gmail-style apps.
+     */
+    private fun clickIcon(
+        s: AgentAccessibilityService,
+        target: String
+    ): Boolean {
+        val hints = when (target.lowercase()) {
+            "plus", "+", "add", "new", "new note", "create" -> listOf(
+                "new note", "create note", "add note", "take a note",
+                "compose", "create", "new", "add", "plus"
+            )
+            "compose" -> listOf("compose", "new mail", "new", "create")
+            "search" -> listOf("search")
+            "edit", "pencil" -> listOf("edit", "pencil", "write")
+            else -> listOf(target.lowercase())
+        }
+        val idHints = listOf(
+            "fab", "compose", "create", "add_note", "new_note",
+            "btn_add", "add_button", "floating"
+        )
+        val width = s.screenWidthPx()
+        val nodes = s.screenNodes().filter { !it.editable }
+        val labelled = nodes.filter { node ->
+            hints.any { hint ->
+                node.normLabel == hint || node.normDesc == hint ||
+                    node.normLabel.startsWith("$hint ") ||
+                    node.normDesc.startsWith("$hint ")
+            } || (target.lowercase() in setOf(
+                "plus", "+", "add", "new", "new note", "create", "compose"
+            ) && idHints.any { node.normId.contains(it) })
+        }.sortedWith(
+            compareByDescending<RecoveryLogic.ScreenNode> { it.clickable }
+                .thenByDescending { it.centerY }
+                .thenByDescending { it.centerX }
+        )
+        for (node in labelled) {
+            LogBus.log(
+                "Tap icon '$target' -> '${node.label.ifEmpty { node.desc }}' " +
+                    "at (${node.centerX},${node.centerY})"
+            )
+            if (s.tapAt(node.centerX.toFloat(), node.centerY.toFloat())) {
+                return true
+            }
+        }
+        if (target.lowercase() in setOf(
+                "plus", "+", "add", "new", "new note", "create", "compose"
+            )
+        ) {
+            val fab = nodes.filter { node ->
+                node.clickable && node.label.isBlank() && node.desc.isBlank() &&
+                    node.width in (width * 0.10).toInt()..(width * 0.30).toInt() &&
+                    node.height in (width * 0.10).toInt()..(width * 0.30).toInt() &&
+                    node.centerX > width * 0.65
+            }.maxByOrNull { it.centerY }
+            if (fab != null) {
+                LogBus.log("Tap FAB fallback at (${fab.centerX},${fab.centerY})")
+                return s.tapAt(fab.centerX.toFloat(), fab.centerY.toFloat())
+            }
+        }
+        LogBus.log("Icon '$target' not found")
+        return false
+    }
+
+    /**
+     * Read/summarize what's on screen (recent Gmail / notes):
+     * sender/subject/snippet lines, UI chrome filtered out.
+     */
+    private fun readRecentScreen(
+        s: AgentAccessibilityService,
+        appName: String
+    ) {
+        settle(1500, quietMs = 200)
+        checkAlive()
+        dismissSafePopups(s)
+        val chrome = setOf(
+            "search", "search mail", "inbox", "compose", "primary",
+            "promotions", "social", "updates", "forums", "starred",
+            "snoozed", "sent", "drafts", "spam", "trash", "all mail",
+            "notes", "reminders", "archive", "labels", "settings",
+            "help", "more", "back", "menu", "navigation drawer",
+            "open navigation drawer", "new note", "take a note",
+            "search your notes", "search in mail", "meet", "chat",
+            "unread", "important", "snooze", "delete", "mark as read"
+        )
+        val lines = s.screenTexts()
+            .map { it.trim() }
+            .filter { line ->
+                line.length >= 3 &&
+                    CanonicalIntent.normalize(line) !in chrome &&
+                    !line.startsWith("http") &&
+                    !Security.isSensitive(line)
+            }
+            .distinct()
+            .take(14)
+        if (lines.isEmpty()) {
+            voice.speak(
+                "$appName open panniten machi, aana recent item onnum " +
+                    "theriyala. Screen paaru, illa scroll panni marupadiyum " +
+                    "'recent enna irukku sollu' nu kelu"
+            )
+            return
+        }
+        PrivacyLog.record(ctx, "read_recent", appName)
+        val summary = lines.joinToString(". ").take(700)
+        LogBus.log("Recent $appName: $summary")
+        voice.speak(
+            if (appName == "Gmail")
+                "Recent mail paathuten machi: $summary. " +
+                    "Edhavadhu mail open panna va?"
+            else "$appName la recent-a irukkuradhu machi: $summary"
+        )
+    }
+
     // ---------------------------------------------------------------- WhatsApp
     // Field hints are strict: the contact goes only into a search
     // field, the message only into the chat message box. A hinted
@@ -753,7 +1631,7 @@ class AgentEngine(
         val contact = resolved.name
         voice.speak("WhatsApp la $contact ku message ready pandren")
         if (!AppLauncher.openApp(ctx, "WhatsApp")) {
-            voice.speak("WhatsApp open aagala machi"); return
+            offerAppChoices(CanonicalApp.WHATSAPP, contact, CanonicalAction.MESSAGE); return
         }
         waitForPackage("com.whatsapp", 10000)
         // Proceed the moment a popup or the search entry exists,
@@ -966,7 +1844,7 @@ class AgentEngine(
             else "YouTube la $query theduren machi"
         )
         if (!AppLauncher.openApp(ctx, "YouTube")) {
-            voice.speak("YouTube open aagala machi"); return
+            offerAppChoices(CanonicalApp.YOUTUBE, query, CanonicalAction.PLAY); return
         }
         waitForPackage("com.google.android.youtube", 10000)
         s.waitForAnyText(
@@ -1163,7 +2041,7 @@ class AgentEngine(
         val s = svc() ?: return
         voice.speak("Zomato la $dish theduren")
         if (!AppLauncher.openApp(ctx, "Zomato")) {
-            voice.speak("Zomato open aagala machi"); return
+            offerAppChoices(CanonicalApp.ZOMATO, dish, CanonicalAction.ORDER); return
         }
         waitForPackage("com.application.zomato", 12000)
         s.waitForTextOrEditable(
@@ -1227,7 +2105,7 @@ class AgentEngine(
         val s = svc() ?: return
         voice.speak("ChatGPT la kekuren machi")
         if (!AppLauncher.openApp(ctx, "ChatGPT")) {
-            voice.speak("ChatGPT app illa machi, install pannirukkiya nu paaru"); return
+            offerAppChoices(CanonicalApp.CHATGPT, question, CanonicalAction.ASK); return
         }
         waitForPackage("com.openai.chatgpt", 12000)
         s.waitForTextOrEditable(

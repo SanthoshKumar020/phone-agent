@@ -44,6 +44,47 @@ sealed class AgentCommand {
     data class OpenSettings(val page:String):AgentCommand()
     data class ShareText(val text:String):AgentCommand()
     data class Multi(val parts:List<AgentCommand>):AgentCommand()
+    /**
+     * Canonical app+entity+action task (any Tanglish word order):
+     * Instagram follow/like, YouTube subscribe/like, generic
+     * search/open in a known app. Toggle-safe in the engine.
+     */
+    data class AppTask(
+        val app: CanonicalApp,
+        val entity: String?,
+        val action: CanonicalAction,
+        val messageText: String? = null
+    ) : AgentCommand()
+    /**
+     * Never a bare "Puriyala": echo what was heard, ask one targeted
+     * question, offer numbered options. [pending*] slots let a picked
+     * option resume the original task instead of restarting.
+     */
+    data class Clarify(
+        val heard: String,
+        val question: String,
+        val options: List<String> = emptyList(),
+        val pendingEntity: String? = null,
+        val pendingAction: CanonicalAction? = null
+    ) : AgentCommand()
+    /**
+     * Generic multi-step app flow, common-sense style:
+     * open app -> tap described icon/button (plus/new/compose/search)
+     * -> type text; or open app -> read/summarize recent items.
+     * "Notes open panni plus icon click panni adhula hi machi nu
+     * type pannu", "Gmail open panni recent mail enna iruku sollu".
+     */
+    data class AppFlow(
+        val appName: String,
+        val tapTarget: String? = null,
+        val typeText: String? = null,
+        val readRecent: Boolean = false
+    ) : AgentCommand()
+    /** Specialist mode switch (SanRemes bots, phone-sized). */
+    data class ModeSwitch(val mode: MachiMode) : AgentCommand()
+    object ListSkills : AgentCommand()
+    /** "continue pannu" / "adhaye marupadiyum pannu": repeat last task. */
+    object RepeatLast : AgentCommand()
     data class Unknown(val raw: String) : AgentCommand()
 }
 
@@ -101,6 +142,7 @@ object CommandParser {
                 s.contains("google la") || s.contains("chrome") ||
                 s.contains("browser") || s.startsWith("share ") ||
                 s.contains("chatgpt") || s.startsWith("remember") ||
+                (s.contains(" nu type") || s.contains(" nu ezhudhu")) ||
                 s.contains("routine save") || s.contains("routine kathuko") ||
                 s.contains("teach routine")
         if (protectedContext) return false
@@ -168,6 +210,36 @@ object CommandParser {
         if (s.contains("screen la enna") || s.contains("read screen") || s.contains("enna irukku screen")) {
             return AgentCommand.ReadScreen
         }
+
+        if (s in listOf("skills enna irukku", "skills sollu", "list skills",
+                "enna skills irukku", "tools enna irukku")
+        ) return AgentCommand.ListSkills
+        if (s in listOf("continue pannu", "continue", "adhaye marupadiyum pannu",
+                "marupadiyum pannu", "repeat pannu", "adhe pannu")
+        ) return AgentCommand.RepeatLast
+
+        // ---- Specialist mode switch ----
+        Regex("^(job|content|phone|normal) mode( on)?( pannu)?$").find(s)?.let { m ->
+            return AgentCommand.ModeSwitch(when (m.groupValues[1]) {
+                "job" -> MachiMode.JOB
+                "content" -> MachiMode.CONTENT
+                "phone" -> MachiMode.PHONE
+                else -> MachiMode.NORMAL
+            })
+        }
+
+        // ---- Generic multi-step app flow (Notes/Gmail/any app) ----
+        // Open app -> tap plus/new/compose icon -> type text, or
+        // open app -> read recent mail/notes. Before canonical so
+        // "Gmail open panni recent mail sollu" is a read, not search.
+        parseAppFlow(raw, s)?.let { return it }
+
+        // ---- Canonical app+entity+action (any word order) ----
+        // Instagram follow/like, YouTube subscribe/like and generic
+        // known-app search/open compile through the canonical schema.
+        // WhatsApp/Chrome/Zomato/ChatGPT/YouTube-play keep their
+        // hardened dedicated flows below.
+        parseCanonical(raw)?.let { return it }
 
         // ---- WhatsApp ----
         if (s.contains("whatsapp") || s.contains("வாட்ஸ்அப்")) {
@@ -383,6 +455,228 @@ object CommandParser {
                 if (text.isNotEmpty()) return AgentCommand.ScrollUntil(text)
             }
         return null
+    }
+
+    /**
+     * Generic multi-step flows (common-sense app use):
+     *  Notes open panni plus icon click panni adhula hi machi nu type pannu
+     *  notes la new note create panni hello nu ezhudhu
+     *  Gmail open panni compose click panni hi nu type pannu
+     *  Gmail open panni recent gmail ena message iruku nu sollu parthu
+     *  gmail la latest mail enna irukku padichu sollu
+     *  notes open panni recent note enna irukku sollu
+     * Dedicated WhatsApp/YouTube/Zomato/ChatGPT/Chrome task flows
+     * are not hijacked: only tap-icon+type, read-recent, and
+     * Notes/Gmail/Keep typing claim here.
+     */
+    private fun parseAppFlow(raw: String, s: String): AgentCommand? {
+        if (s.startsWith("type ") || s.startsWith("ezhudhu ") ||
+            s.contains("laptop") || s.contains("computer")
+        ) return null
+        val dedicated = listOf(
+            "whatsapp", "youtube", "zomato", "chatgpt", "chat gpt",
+            "chrome", "instagram", "insta"
+        ).any { s.contains(it) }
+
+        // ---- Read recent mail / notes / messages ----
+        val readApp = when {
+            listOf("gmail", "inbox", "mail", "email").any { s.contains(it) } ->
+                "Gmail"
+            listOf("notes", "note", "keep").any {
+                Regex("\\b$it\\b").containsMatchIn(s)
+            } -> "Notes"
+            else -> null
+        }
+        val recentWord = listOf(
+            "recent", "latest", "pudhu", "puthu", "kadaisi", "last",
+            "inbox", "new mail", "new message"
+        ).any { s.contains(it) }
+        val readWord = listOf(
+            "enna", "ena", "sollu", "paarthu", "parthu", "paathu",
+            "read", "padichu", "check", "summary", "iruku", "irukku",
+            "kaatu", "show"
+        ).any { Regex("\\b$it\\b").containsMatchIn(s) }
+        val itemWord = listOf(
+            "mail", "gmail", "email", "message", "note", "notes"
+        ).any { s.contains(it) }
+        if (readApp != null && recentWord && readWord && itemWord &&
+            !s.contains("type pannu") && !s.contains("follow") &&
+            !s.contains("message pannu")
+        ) {
+            return AgentCommand.AppFlow(readApp, readRecent = true)
+        }
+        // "inbox check pannu" / "mail check pannu"
+        if (readApp == "Gmail" && s.contains("check") &&
+            !s.contains("type")
+        ) return AgentCommand.AppFlow("Gmail", readRecent = true)
+
+        // ---- Tap icon/button, then type ----
+        // Work on raw for typed-text casing; match case-insensitively.
+        val tapType = Regex(
+            "(?i)^(?:machi\\s+)?(.+?)\\s+(?:open\\s+(?:panni|pannu|pannunga)\\s+|la\\s+|le\\s+)?" +
+                "(plus|new note|new|compose|search|add|create|edit|pencil|\\+)\\s*" +
+                "(?:icon|button)?\\s*(?:click|tap|press|open|create)?\\s*" +
+                "(?:panni|pannu|pannitu)?\\s*(?:adhula|athula|adula|adhule|ulla)?\\s*" +
+                "(.+?)\\s+nu\\s+(?:type|ezhudhu|eludhu|write)\\s*(?:pannu|pannunga)?$"
+        ).find(raw.trim())
+        if (tapType != null) {
+            val appName = cleanAppName(tapType.groupValues[1])
+            val tap = tapType.groupValues[2].lowercase()
+                .let { if (it == "+") "plus" else it }
+            val text = tapType.groupValues[3].trim()
+            if (appName.isNotEmpty() && text.isNotEmpty() &&
+                appName.split(" ").size <= 3
+            ) {
+                return AgentCommand.AppFlow(appName, tapTarget = tap, typeText = text)
+            }
+        }
+        // Tap icon only, no typing: "notes open panni plus icon click pannu"
+        val tapOnly = Regex(
+            "(?i)^(?:machi\\s+)?(.+?)\\s+(?:open\\s+(?:panni|pannu)\\s+|la\\s+|le\\s+)" +
+                "(plus|new note|new|compose|search|add|create|edit|pencil|\\+)\\s*" +
+                "(?:icon|button)?\\s*(?:click|tap|press)\\s*(?:pannu|panni)?$"
+        ).find(raw.trim())
+        if (tapOnly != null && !dedicated) {
+            val appName = cleanAppName(tapOnly.groupValues[1])
+            if (appName.isNotEmpty() && appName.split(" ").size <= 3) {
+                return AgentCommand.AppFlow(
+                    appName,
+                    tapTarget = tapOnly.groupValues[2].lowercase()
+                        .let { if (it == "+") "plus" else it }
+                )
+            }
+        }
+        // ---- Type in Notes/Gmail/Keep without an icon step ----
+        if (!dedicated) {
+            Regex(
+                "(?i)^(?:machi\\s+)?(notes?|keep|google keep|gmail)\\s+" +
+                    "(?:open\\s+(?:panni|pannu)\\s+|la\\s+|le\\s+)?" +
+                    "(?:adhula\\s+|athula\\s+)?(.+?)\\s+nu\\s+" +
+                    "(?:type|ezhudhu|eludhu|write)\\s*(?:pannu)?$"
+            ).find(raw.trim())?.let { m ->
+                val appName = cleanAppName(m.groupValues[1])
+                val text = m.groupValues[2].trim()
+                if (text.isNotEmpty()) {
+                    return AgentCommand.AppFlow(appName, typeText = text)
+                }
+            }
+            // "<text> nu notes la type pannu"
+            Regex(
+                "(?i)^(.+?)\\s+nu\\s+(notes?|keep|google keep|gmail)\\s+" +
+                    "(?:la\\s+|le\\s+)?(?:type|ezhudhu|eludhu)\\s*(?:pannu)?$"
+            ).find(raw.trim())?.let { m ->
+                val text = m.groupValues[1].trim()
+                if (text.isNotEmpty() && text.split(" ").size <= 12) {
+                    return AgentCommand.AppFlow(
+                        cleanAppName(m.groupValues[2]), typeText = text
+                    )
+                }
+            }
+        }
+        // Icon+type with no app named: ask which app, with options.
+        if (Regex("(?i)(plus|compose|new) (icon|button)? ?(click|tap) panni .+ nu type")
+                .containsMatchIn(s)
+        ) {
+            return AgentCommand.Clarify(
+                heard = raw.trim(),
+                question = "Naan ketadhu '${raw.trim().take(80)}' machi. " +
+                    "Endha app la plus click panni type panna? " +
+                    "1) Notes 2) Gmail 3) WhatsApp. Number sollu, " +
+                    "illa 'Notes open panni plus icon click panni hi nu " +
+                    "type pannu' maari full-a sollu.",
+                options = listOf("Notes", "Gmail", "WhatsApp")
+            )
+        }
+        return null
+    }
+
+    private fun cleanAppName(rawApp: String): String {
+        var app = norm(rawApp)
+            .replace(Regex("\\b(machi|please|open|panni|pannu|la|le|app)\\b"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        app = when (app) {
+            "note", "notes" -> "Notes"
+            "keep", "google keep" -> "Keep"
+            "gmail", "mail", "email", "inbox" -> "Gmail"
+            else -> app.split(" ")
+                .joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+        }
+        return app
+    }
+
+    /**
+     * Route a canonical task to AppTask/Clarify, or null to fall
+     * through to the dedicated flows. Claimed here:
+     *  - Instagram: follow/unfollow/like/unlike/search/open-entity
+     *    ("Instagram open panni VJ Siddhu vlogs page follow kudu")
+     *  - YouTube: subscribe/unsubscribe/like/unlike/search-entity
+     *    (play stays with parseYouTube's recovery flow)
+     *  - follow/subscribe/like with entity, app implied by action
+     *  - generic known app + entity + search/open/follow/like
+     *  - missing entity/app for those actions -> Clarify (echo +
+     *    question + options), never Unknown/Puriyala
+     * Plain "instagram open pannu" stays OpenApp.
+     */
+    private fun parseCanonical(raw: String): AgentCommand? {
+        val s = norm(raw)
+        if (s.startsWith("type ") || s.startsWith("ezhudhu ") ||
+            s.startsWith("tap ") || s.startsWith("click ") ||
+            s.startsWith("share ") || s.startsWith("search ") ||
+            s.contains("laptop") || s.contains("computer")
+        ) return null
+        val task = CanonicalIntent.parse(raw) ?: return null
+        val app = task.app
+        val action = task.action ?: return null
+
+        val dedicatedApp = app in setOf(
+            CanonicalApp.WHATSAPP, CanonicalApp.CHROME,
+            CanonicalApp.ZOMATO, CanonicalApp.CHATGPT
+        )
+        if (dedicatedApp) return null
+        if (app == CanonicalApp.YOUTUBE && action in setOf(
+                CanonicalAction.PLAY, CanonicalAction.OPEN
+            )
+        ) return null
+        if (action == CanonicalAction.OPEN && task.entity.isNullOrBlank()) {
+            return null // plain app open, existing path
+        }
+        val claimed = when {
+            app == CanonicalApp.INSTAGRAM -> true
+            app == CanonicalApp.YOUTUBE -> action in setOf(
+                CanonicalAction.SUBSCRIBE, CanonicalAction.UNSUBSCRIBE,
+                CanonicalAction.LIKE, CanonicalAction.UNLIKE,
+                CanonicalAction.SEARCH, CanonicalAction.FOLLOW,
+                CanonicalAction.UNFOLLOW
+            )
+            action in setOf(
+                CanonicalAction.FOLLOW, CanonicalAction.UNFOLLOW,
+                CanonicalAction.LIKE, CanonicalAction.UNLIKE,
+                CanonicalAction.SUBSCRIBE, CanonicalAction.UNSUBSCRIBE
+            ) -> true
+            app != null && !task.entity.isNullOrBlank() && action in setOf(
+                CanonicalAction.SEARCH, CanonicalAction.OPEN,
+                CanonicalAction.PLAY
+            ) -> true
+            else -> false
+        }
+        if (!claimed) return null
+
+        if (!task.complete) {
+            return AgentCommand.Clarify(
+                heard = raw.trim(),
+                question = task.clarifyQuestion
+                    ?: CanonicalIntent.unknownClarify(raw),
+                options = task.alternatives,
+                pendingEntity = task.entity,
+                pendingAction = action
+            )
+        }
+        return AgentCommand.AppTask(
+            app = app ?: return null,
+            entity = task.entity,
+            action = action,
+            messageText = task.messageText
+        )
     }
 
     /**

@@ -3,6 +3,7 @@ package com.santhosh.phoneagent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 
 object AppLauncher {
 
@@ -14,6 +15,10 @@ object AppLauncher {
         "chat gpt" to "com.openai.chatgpt",
         "youtube" to "com.google.android.youtube",
         "instagram" to "com.instagram.android",
+        "insta" to "com.instagram.android",
+        "ig" to "com.instagram.android",
+        "yt" to "com.google.android.youtube",
+        "wa" to "com.whatsapp",
         "chrome" to "com.android.chrome",
         "gmail" to "com.google.android.gm",
         "maps" to "com.google.android.apps.maps",
@@ -33,6 +38,63 @@ object AppLauncher {
         "linkedin" to "com.linkedin.android",
         "naukri" to "naukriApp.appModules.login"
     )
+
+    /**
+     * Installed AND launchable? Packages are declared in the
+     * manifest <queries> so package visibility cannot lie. Installed
+     * but disabled / no launcher activity counts as not usable.
+     */
+    fun isInstalled(ctx: Context, pkg: String): Boolean {
+        return try {
+            val info = ctx.packageManager.getPackageInfo(pkg, 0)
+            info.applicationInfo?.enabled == true &&
+                ctx.packageManager.getLaunchIntentForPackage(pkg) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isInstalled(ctx: Context, app: CanonicalApp): Boolean =
+        isInstalled(ctx, app.pkg)
+
+    /** Canonical app for a spoken name, or null if not in the catalog. */
+    fun canonicalApp(spokenName: String): CanonicalApp? {
+        val name = spokenName.lowercase().trim()
+        return CanonicalApp.values().firstOrNull { app ->
+            name == app.display.lowercase() || name in app.aliases
+        }
+    }
+
+    /** Play Store listing for [app]; https fallback if market:// fails. */
+    fun openPlayStore(ctx: Context, app: CanonicalApp): Boolean {
+        val market = Intent(
+            Intent.ACTION_VIEW, Uri.parse("market://details?id=${app.pkg}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            ctx.startActivity(market); true
+        } catch (_: Exception) {
+            openUrl(ctx, app.playStoreUrl())
+        }
+    }
+
+    /** Play Store search for an unknown spoken app name. */
+    fun openPlayStoreSearch(ctx: Context, query: String): Boolean =
+        openUrl(
+            ctx,
+            "https://play.google.com/store/search?q=" +
+                Uri.encode(query) + "&c=apps"
+        )
+
+    fun openUrl(ctx: Context, url: String): Boolean = try {
+        ctx.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    } catch (e: Exception) {
+        LogBus.log("Open URL failed: ${e.message}")
+        false
+    }
 
     fun launchByPackage(ctx: Context, pkg: String): Boolean {
         val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return false

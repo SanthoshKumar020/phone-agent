@@ -3,7 +3,7 @@ package com.santhosh.phoneagent
 object Brain{
  val tools=listOf("open_app","whatsapp","youtube","zomato","chatgpt","call","reminder","timer","web_search",
   "open_website","briefing","weather","news","phone_status","notifications","memory",
-  "laptop","media","flashlight","settings","share","tap","type","scroll","back","home","read_screen")
+  "instagram","youtube_subscribe","app_flow","laptop","media","flashlight","settings","share","tap","type","scroll","back","home","read_screen")
  fun describe(cmd:AgentCommand):String=cmd.javaClass.simpleName
  /** Returns clarification question if entities missing, else null. */
  fun clarification(cmd:AgentCommand):String?=when(cmd){
@@ -12,5 +12,9 @@ object Brain{
    is AgentCommand.Reminder->if(cmd.text.isBlank())"Enna remind pannanum machi?" else null
    is AgentCommand.LaptopCommand->if(cmd.command.isBlank())"Laptop la enna pannanum machi?" else null
    is AgentCommand.YouTubePlay->if(cmd.query.isBlank())"YouTube la enna play pannanum machi?" else null
+   is AgentCommand.AppTask->if(cmd.entity.isNullOrBlank()&&cmd.action!=CanonicalAction.OPEN)
+     CanonicalIntent.clarifyFor("",cmd.app,cmd.entity,cmd.action,listOf("entity")) else null
+   is AgentCommand.Clarify->null
+   is AgentCommand.AppFlow->null
    else->null}
 }

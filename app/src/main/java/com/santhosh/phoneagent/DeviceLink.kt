@@ -157,7 +157,7 @@ fun DeviceLink.parseQrPayload(payload:String):Triple<String,String,Long>?{
  if(!isPrivateLanIp(ip)||!code.matches(Regex("\\d{6}"))||exp<=0L)return null
  return Triple(ip,code,exp)}
 fun DeviceLink.pairFromQr(c:Context,payload:String):String{
- val p=parseQrPayload(payload)?:return "QR payload puriyala machi, laptop screen la irukkura machi://pair code paste pannu"
+ val p=parseQrPayload(payload)?:return "QR payload sari illa machi, laptop screen la irukkura machi://pair code full-a paste pannu, illa pairing code type pannidu"
  val now=System.currentTimeMillis()/1000
  if(now>p.third)return "Pairing code expire aachu machi, laptop la pudhu code edu"
  if(p.third-now>600)return "QR expiry sari illa machi, laptop la pudhu code edu"

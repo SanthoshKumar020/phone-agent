@@ -12,12 +12,40 @@ import java.text.SimpleDateFormat
 import java.util.*
 /** Phase 5+9: native API phone actions + briefing data. */
 object PhoneActions{
- fun call(c:Context,name:String):Boolean{ // dialer only, user presses call (confirm in engine)
-   val i=Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-   // name search via contacts intent if not a number
-   if(name.any{it.isLetter()}){i.data=Uri.parse("tel:"); }
-   else i.data=Uri.parse("tel:"+name.filter{it.isDigit()||it=='+'})
-   return try{c.startActivity(i);true}catch(_:Exception){false}}
+ fun hasCallPermission(c:Context):Boolean=
+   c.checkSelfPermission(android.Manifest.permission.CALL_PHONE)==
+     android.content.pm.PackageManager.PERMISSION_GRANTED
+ /**
+  * Place the call AFTER engine confirmation. CALL_PHONE granted ->
+  * ACTION_CALL (call starts immediately, no dial button for the
+  * user). Not granted -> ACTION_DIAL with the number filled; the
+  * engine then taps the call button itself via accessibility.
+  * Returns the plan actually used.
+  */
+ fun callNumber(c:Context,number:String):CallLogic.CallPlan{
+   val plan=CallLogic.plan(hasCallPermission(c),number)
+   if(plan==CallLogic.CallPlan.NO_NUMBER)return plan
+   val tel=Uri.parse("tel:"+Uri.encode(CallLogic.normalizeNumber(number)))
+   val action=if(plan==CallLogic.CallPlan.DIRECT_CALL)
+     Intent.ACTION_CALL else Intent.ACTION_DIAL
+   return try{
+     c.startActivity(Intent(action,tel).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+     LogBus.log("Call plan $plan")
+     plan
+   }catch(e:Exception){
+     LogBus.log("Call failed $plan: ${e.message}")
+     // ACTION_CALL refused (permission revoked mid-flight): dialer
+     // fallback, engine auto-taps. Never a dead end.
+     if(plan==CallLogic.CallPlan.DIRECT_CALL){
+       try{c.startActivity(Intent(Intent.ACTION_DIAL,tel)
+         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+         CallLogic.CallPlan.DIAL_AND_TAP
+       }catch(_:Exception){CallLogic.CallPlan.NO_NUMBER}
+     }else CallLogic.CallPlan.NO_NUMBER
+   }}
+ /** Legacy entry: number only, never an empty dialer. */
+ fun call(c:Context,name:String):Boolean=
+   callNumber(c,name)!=CallLogic.CallPlan.NO_NUMBER
  fun openWebsite(c:Context,url:String):Boolean=try{
    c.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));true}catch(_:Exception){false}
  fun webSearch(c:Context,q:String):Boolean=openWebsite(c,"https://www.google.com/search?q="+Uri.encode(q))
