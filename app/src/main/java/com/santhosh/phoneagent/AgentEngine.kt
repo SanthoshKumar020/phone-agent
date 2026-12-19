@@ -48,6 +48,30 @@ class AgentEngine(
     private val activeGeneration = AtomicLong(-1)
     @Volatile private var currentFuture: Future<*>? = null
 
+    /**
+     * Dangerous tap labels the user already confirmed at the
+     * GovernanceGate hook for the command now executing (the gate
+     * question named every such part). The execution-point guard
+     * in TapText/AppFlow consults this so one named yes is asked
+     * exactly once; cleared when the top-level execute returns.
+     * Routine/repeat taps were never named by the gate, so they
+     * still confirm at the execution point.
+     */
+    @Volatile private var gateConfirmedTaps: Set<String> = emptySet()
+
+    private fun dangerousTapLabels(cmd: AgentCommand): Set<String> =
+        when (cmd) {
+            is AgentCommand.TapText ->
+                if (Security.isDangerousTapLabel(cmd.text))
+                    setOf(cmd.text.trim().lowercase()) else emptySet()
+            is AgentCommand.AppFlow ->
+                cmd.tapTarget?.takeIf { Security.isDangerousTapLabel(it) }
+                    ?.let { setOf(it.trim().lowercase()) } ?: emptySet()
+            is AgentCommand.Multi ->
+                cmd.parts.flatMap { dangerousTapLabels(it) }.toSet()
+            else -> emptySet()
+        }
+
     // ------------------------------------------------- speculative resolve
     // Streaming partials arrive while the user is still speaking.
     // Pre-warming the pruned tree / pre-resolving a contact then means
@@ -166,7 +190,12 @@ class AgentEngine(
         cancelled = true
         busy = false
         currentFuture?.cancel(true)
+        // Stop means stop everything: a command queued before the
+        // stop must not run later, after the next command finishes.
+        TaskQueue.clear(ctx)
         voice.stopListening()
+        OverlayService.clearAnnotation()
+        OverlayService.dismissConfirm()
         voice.speak("Seri machi, niruthiten")
     }
 
@@ -174,7 +203,10 @@ class AgentEngine(
     private fun stopFromWorker() {
         generation.incrementAndGet()
         cancelled = true
+        TaskQueue.clear(ctx)
         voice.stopListening()
+        OverlayService.clearAnnotation()
+        OverlayService.dismissConfirm()
         voice.speak("Seri machi, niruthiten")
     }
 
@@ -204,10 +236,22 @@ class AgentEngine(
         val gen = generation.incrementAndGet()
         val task = java.util.concurrent.FutureTask<Unit> {
             activeGeneration.set(gen)
+            // Measured-latency stages (Latency in RecoveryLogic.kt):
+            // monotonic nanoTime around the work already done here,
+            // one summary log line in finally. No extra traversals,
+            // no formatting on the hot path.
+            Latency.beginCommand()
+            val totalT0 = System.nanoTime()
             try {
+                val parseT0 = System.nanoTime()
                 var cmd = CommandParser.parse(utterance)
+                Latency.record(Latency.Stage.PARSE, System.nanoTime() - parseT0)
                 if (cmd is AgentCommand.Unknown) {
+                    val llmT0 = System.nanoTime()
                     LlmParser.parse(ctx, utterance)?.let { cmd = it }
+                    Latency.record(
+                        Latency.Stage.PARSE_LLM, System.nanoTime() - llmT0
+                    )
                 }
                 checkAlive()
                 if (cmd == speculativeCmd &&
@@ -228,16 +272,48 @@ class AgentEngine(
                     FailureJournal.record(ctx, utterance,
                         Brain.describe(cmd))
                 }
-                val clarification = if (verdict == GateVerdict.DENY) {
-                    GovernanceGate.denyText(cmd)
-                } else {
-                    Brain.clarification(cmd)
+                // GovernanceGate ASK hook (round 3): HIGH and
+                // consequential actions the engine does not already
+                // confirm internally must be asked, naming the exact
+                // action+target, before execute. On yes, execute
+                // directly (Brain's dangerous-tap block is the
+                // pre-hook safety net, not a second gate); on no,
+                // nothing runs. ASK with no question = internal
+                // confirm satisfies the gate, do not double-ask.
+                val gateQuestion = if (verdict == GateVerdict.ASK) {
+                    GovernanceGate.confirmQuestion(cmd)
+                } else null
+                val clarification = when {
+                    verdict == GateVerdict.DENY ->
+                        GovernanceGate.denyText(cmd)
+                    // Gate hook will ask naming every dangerous
+                    // tap; entity clarifications still apply.
+                    else -> Brain.clarification(
+                        cmd, skipDangerousTapBlock = gateQuestion != null
+                    )
                 }
                 if (clarification != null) {
                     voice.speak(clarification)
                     MemoryManager.history(ctx, utterance, clarification)
+                } else if (gateQuestion != null && !confirm(gateQuestion)) {
+                    voice.speak("Seri machi, pannala")
+                    MemoryManager.history(ctx, utterance, "gate-confirm-no")
                 } else {
-                    execute(cmd)
+                    // Top-level act only: recursive execute() calls
+                    // (Multi parts, routine steps, RepeatLast) are
+                    // inside this interval, not recorded separately.
+                    if (gateQuestion != null) {
+                        gateConfirmedTaps = dangerousTapLabels(cmd)
+                    }
+                    val actT0 = System.nanoTime()
+                    try {
+                        execute(cmd)
+                    } finally {
+                        gateConfirmedTaps = emptySet()
+                        Latency.record(
+                            Latency.Stage.ACT, System.nanoTime() - actT0
+                        )
+                    }
                     MemoryManager.history(ctx, utterance, Brain.describe(cmd))
                 }
             } catch (_: CancellationException) {
@@ -249,6 +325,8 @@ class AgentEngine(
                     voice.speak("Sorry machi, error aachu. Marupadiyum try pannu")
                 }
             } finally {
+                Latency.record(Latency.Stage.TOTAL, System.nanoTime() - totalT0)
+                Latency.summaryLine()?.let { LogBus.log(it) }
                 // Only the current generation may clear busy; a stopped
                 // run unwinding late must not unblock a newer command.
                 if (generation.get() == gen) {
@@ -380,21 +458,29 @@ class AgentEngine(
         }
         voice.speak(question)
         val lock = Object()
-        var answer: Boolean? = null
+        // First answer wins; after close (answered / timeout / stop)
+        // late overlay taps and late voice results are rejected.
+        val gate = SingleAnswerGate<Boolean>()
         main.post {
             confirmUi(question) { choice ->
-                synchronized(lock) { if (answer == null) { answer = choice; lock.notifyAll() } }
+                if (gate.tryAnswer(choice)) {
+                    synchronized(lock) { lock.notifyAll() }
+                }
             }
             // Also listen for spoken yes/no once the question has
             // mostly been spoken (short questions confirm faster).
             val listenDelayMs = (900 + question.length * 35L).coerceIn(1200, 4000)
             main.postDelayed({
-                voice.listen(
+                // Answered by overlay tap (or stopped) before the
+                // delayed listen fired: starting it now would hold
+                // the mic floor and swallow the user's next command
+                // — including "machi stop" — into a dead callback.
+                if (!gate.closed) voice.listen(
                     onResult = { heard ->
                         val yes = CommandParser.isYes(heard)
                         val no = CommandParser.isNo(heard)
-                        if (yes || no) synchronized(lock) {
-                            if (answer == null) { answer = yes; lock.notifyAll() }
+                        if ((yes || no) && gate.tryAnswer(yes)) {
+                            synchronized(lock) { lock.notifyAll() }
                         }
                     },
                     onError = { /* overlay buttons still available */ },
@@ -405,25 +491,39 @@ class AgentEngine(
                 )
             }, listenDelayMs)
         }
-        synchronized(lock) {
-            val end = System.currentTimeMillis() + 30000
-            while (answer == null && System.currentTimeMillis() < end) {
-                checkAlive()
-                try {
-                    lock.wait(500)
-                } catch (_: InterruptedException) {
+        var ok = false
+        try {
+            synchronized(lock) {
+                // Monotonic deadline: a wall-clock change (NTP sync,
+                // timezone travel) must not stretch or kill the wait.
+                val end = SystemClock.elapsedRealtime() + 30000
+                while (gate.answer() == null &&
+                    SystemClock.elapsedRealtime() < end
+                ) {
                     checkAlive()
+                    try {
+                        lock.wait(500)
+                    } catch (_: InterruptedException) {
+                        checkAlive()
+                    }
                 }
             }
+            ok = gate.answer() == true
+        } finally {
+            // Stop/timeout path included: never leave the mic
+            // listening into a dead gate or a stale checkpoint.
+            gate.close()
+            voice.stopListening()
+            // Voice-answered/timed-out confirms must not leave the
+            // overlay panel up until auto-dismiss.
+            OverlayService.dismissConfirm()
+            CheckpointStore.clear(ctx)
         }
-        voice.stopListening()
         checkAlive()
-        val ok = answer == true
         LogBus.log("Confirm '$question' -> $ok")
         // Answered from MACHI / another screen? Go back to the
         // task's app ourselves before the caller looks for buttons.
         if (ok) resumeToTaskApp(taskPkg)
-        CheckpointStore.clear(ctx)
         return ok
     }
 
@@ -436,16 +536,19 @@ class AgentEngine(
         val taskPkg = foregroundPackage()
         voice.speak(question)
         val lock = Object()
-        var picked: Int? = null
+        val gate = SingleAnswerGate<Int>()
         var heardAny = false
         val delayMs = (1200 + question.length * 45L).coerceIn(1600, 7000)
         main.postDelayed({
-            voice.listen(
+            // Stopped/timed out before the delayed listen fired:
+            // do not start a listen nobody is waiting on (it would
+            // swallow the next command, stop phrase included).
+            if (!gate.closed) voice.listen(
                 onResult = { heard ->
                     val index = parseChoice(heard, options)
                     synchronized(lock) {
                         heardAny = true
-                        if (picked == null) picked = index
+                        if (index != null) gate.tryAnswer(index)
                         lock.notifyAll()
                     }
                 },
@@ -457,19 +560,26 @@ class AgentEngine(
                 earlyCommit = false
             )
         }, delayMs)
-        synchronized(lock) {
-            val end = System.currentTimeMillis() + 25000
-            while (!heardAny && System.currentTimeMillis() < end) {
-                checkAlive()
-                try {
-                    lock.wait(500)
-                } catch (_: InterruptedException) {
+        try {
+            synchronized(lock) {
+                // Monotonic deadline (wall-clock changes must not
+                // stretch or kill the wait).
+                val end = SystemClock.elapsedRealtime() + 25000
+                while (!heardAny && SystemClock.elapsedRealtime() < end) {
                     checkAlive()
+                    try {
+                        lock.wait(500)
+                    } catch (_: InterruptedException) {
+                        checkAlive()
+                    }
                 }
             }
+        } finally {
+            gate.close()
+            voice.stopListening()
         }
-        voice.stopListening()
         checkAlive()
+        val picked = gate.answer()
         LogBus.log("Voice choice -> $picked of $options")
         if (picked != null) resumeToTaskApp(taskPkg)
         return picked
@@ -523,15 +633,21 @@ class AgentEngine(
             it.first == spoken.lowercase() &&
                 SystemClock.elapsedRealtime() - speculativeContactAtMs < 15000
         }
+        // RESOLVE measures resolution compute only (cache hit shows
+        // as ~0, which is the speculative win made visible); the ASK
+        // voice-choice wait below is user think-time, not resolve.
+        val resolveT0 = System.nanoTime()
         val resolution = if (cached != null) {
             LogBus.log("Contact '$spoken' from speculative partial cache")
             cached.second
         } else try {
             DeviceContacts.resolve(ctx, spoken)
         } catch (e: Exception) {
+            Latency.record(Latency.Stage.RESOLVE, System.nanoTime() - resolveT0)
             LogBus.log("Contact resolve failed: ${e.message}")
             return ResolvedContact(spoken, null)
         }
+        Latency.record(Latency.Stage.RESOLVE, System.nanoTime() - resolveT0)
         return when (resolution.decision) {
             ContactResolver.Decision.AUTO -> {
                 val best = resolution.best!!.candidate
@@ -580,6 +696,44 @@ class AgentEngine(
 
     // -------------------------------------------------------------- execute
 
+    /**
+     * Gate for steps the top-level hook never saw (routine steps,
+     * RepeatLast re-parse): DENY blocks, ASK asks confirmQuestion
+     * naming the exact action, entity clarification applies.
+     * Multi parts do NOT come through here — the top-level gate
+     * question already named every gate-confirm part.
+     */
+    private fun executeGatedStep(cmd: AgentCommand, routineDepth: Int) {
+        val verdict = GovernanceGate.evaluate(cmd)
+        if (verdict == GateVerdict.DENY) {
+            voice.speak(GovernanceGate.denyText(cmd))
+            return
+        }
+        val question = if (verdict == GateVerdict.ASK) {
+            GovernanceGate.confirmQuestion(cmd)
+        } else null
+        val clarification = Brain.clarification(
+            cmd, skipDangerousTapBlock = question != null
+        )
+        if (clarification != null) {
+            voice.speak(clarification)
+            return
+        }
+        if (question != null && !confirm(question)) {
+            voice.speak("Seri machi, pannala")
+            return
+        }
+        val previous = gateConfirmedTaps
+        if (question != null) {
+            gateConfirmedTaps = previous + dangerousTapLabels(cmd)
+        }
+        try {
+            execute(cmd, routineDepth)
+        } finally {
+            gateConfirmedTaps = previous
+        }
+    }
+
     private fun execute(cmd: AgentCommand, routineDepth: Int = 0) {
         checkAlive()
         when (cmd) {
@@ -620,6 +774,26 @@ class AgentEngine(
             }
             is AgentCommand.ReadScreen -> readScreen()
             is AgentCommand.TapText -> {
+                // Defence in depth at the execution point: Brain
+                // blocks a dangerous tap only as a top-level
+                // command. The same TapText inside a Multi
+                // ("youtube open pannu apram send tap pannu"), a
+                // routine step or a RepeatLast reaches execute()
+                // directly — it must still never fire on voice
+                // alone. Internal confirmed flows (WhatsApp Send)
+                // tap via clickExactText, not TapText, so they are
+                // not double-asked.
+                if (Security.isDangerousTapLabel(cmd.text) &&
+                    cmd.text.trim().lowercase() !in gateConfirmedTaps &&
+                    !confirm(
+                        "'${cmd.text}' tap pannava machi? " +
+                            "Aama illa nu sollu, illa button press pannu"
+                    )
+                ) {
+                    voice.speak("Seri machi, '${cmd.text}' tap pannala")
+                    return
+                }
+                checkAlive()
                 val s = svc() ?: return
                 if (s.clickText(cmd.text) || VisionFallback.onTapMiss(s, cmd.text)) {
                     pushUndo("tap ${cmd.text}") {
@@ -670,7 +844,14 @@ class AgentEngine(
             is AgentCommand.ListSkills -> voice.speak(SkillRegistry.spoken())
             is AgentCommand.RepeatLast -> {
                 val last = TaskContext.lastUtterance
-                if (last.isBlank() ||
+                // Depth bound, not just the direct self-check: a
+                // Multi containing RepeatLast ("youtube open pannu
+                // apram marupadiyum pannu") re-parses to itself, so
+                // without a bound this recurses until stack overflow,
+                // re-running the earlier parts every level.
+                if (routineDepth >= 2) {
+                    voice.speak("Marupadiyum marupadiyum panna mudiyadhu machi, niruthiten")
+                } else if (last.isBlank() ||
                     CommandParser.parse(last) is AgentCommand.RepeatLast
                 ) {
                     voice.speak(
@@ -679,7 +860,9 @@ class AgentEngine(
                     )
                 } else {
                     voice.speak("Seri machi, adhaye marupadiyum pandren")
-                    execute(CommandParser.parse(last), routineDepth)
+                    executeGatedStep(
+                        CommandParser.parse(last), routineDepth + 1
+                    )
                 }
             }
             is AgentCommand.ModeSwitch -> {
@@ -766,7 +949,7 @@ class AgentEngine(
                   if(f.isEmpty()&&last.isBlank())append("Onnum save pannala machi")})}
             is AgentCommand.MemoryForget -> {val n=MemoryManager.forget(ctx,cmd.query);voice.speak("$n memory delete panniten machi")}
             is AgentCommand.LaptopCommand -> {
-                val risky=listOf("delete","remove","close","shutdown","restart","install","move","rename").any{cmd.command.lowercase().contains(it)}
+                val risky=Security.isRiskyLaptopCommand(cmd.command)
                 if(risky&&!confirm("Laptop la '${cmd.command}' pannava machi? Confirm pannu"))
                     voice.speak("Seri machi, laptop la pannala")
                 else voice.speak(DeviceLink.sendToLaptop(ctx,cmd.command,confirmed=risky))}
@@ -796,7 +979,7 @@ class AgentEngine(
                 pushUndo("open settings") { AgentAccessibilityService.instance?.back() == true }
                 voice.speak("Settings open pandren")
             }
-            is AgentCommand.ShareText -> {if(confirm("Share pannava machi?"))PhoneActions.share(ctx,cmd.text)}
+            is AgentCommand.ShareText -> {if(confirm("'${cmd.text.take(120)}' share pannava machi? Aama illa nu sollu"))PhoneActions.share(ctx,cmd.text)}
             is AgentCommand.Unknown -> {
                 // Never a bare "Puriyala": echo + options + examples.
                 voice.speak(CanonicalIntent.unknownClarify(cmd.raw))
@@ -836,7 +1019,7 @@ class AgentEngine(
                 LogBus.log("Routine '$name': puriyadha step '$step', skip")
                 continue
             }
-            execute(stepCmd, routineDepth + 1)
+            executeGatedStep(stepCmd, routineDepth + 1)
             if (index < steps.lastIndex) settle(1200)
         }
         voice.speak("$name routine mudinjidhu machi")
@@ -868,8 +1051,12 @@ class AgentEngine(
     }
 
     private fun isSensitive(text: String): Boolean {
+        // Union of the local list and Security's (labeled-secret and
+        // card-like patterns): typing must fail safe on either.
         val t = text.lowercase()
-        return listOf("otp", "password", "pin", "cvv", "card number").any { t.contains(it) }
+        return Security.isSensitive(text) ||
+            listOf("otp", "password", "pin", "cvv", "card number")
+                .any { t.contains(it) }
     }
 
     private fun readScreen() {
@@ -1678,6 +1865,20 @@ class AgentEngine(
             return
         }
         if (cmd.tapTarget != null) {
+            // Same execution-point guard as TapText: a dangerous
+            // icon target (send/order/pay…) needs confirmation,
+            // however the AppFlow was produced (parser or LLM).
+            if (Security.isDangerousTapLabel(cmd.tapTarget) &&
+                cmd.tapTarget.trim().lowercase() !in gateConfirmedTaps &&
+                !confirm(
+                    "'${cmd.tapTarget}' tap pannava machi? " +
+                        "Aama illa nu sollu, illa button press pannu"
+                )
+            ) {
+                voice.speak("Seri machi, '${cmd.tapTarget}' tap pannala")
+                return
+            }
+            checkAlive()
             if (clickIcon(s, cmd.tapTarget)) {
                 settle(1800, quietMs = 150)
                 checkAlive()
@@ -2514,8 +2715,10 @@ class AgentEngine(
         // Streaming keeps firing events, so each settle timeout is a
         // chance to check; a quiet screen means streaming finished.
         var answer = ""
-        val end = System.currentTimeMillis() + 45000
-        while (System.currentTimeMillis() < end) {
+        // Monotonic deadline: wall-clock changes must not stretch
+        // or kill the answer wait.
+        val end = SystemClock.elapsedRealtime() + 45000
+        while (SystemClock.elapsedRealtime() < end) {
             checkAlive()
             settle(3500, quietMs = 900)
             val now = s.screenTexts()

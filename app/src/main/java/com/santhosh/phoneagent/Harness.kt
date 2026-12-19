@@ -31,44 +31,101 @@ object GovernanceGate {
     /**
      * Fail-closed verdict for a parsed command. [level] mirrors
      * SanRemes approval levels: FULL still cannot skip the deny
-     * floor (secrets, payment, delete); ASK asks on medium risk;
-     * AUTO_SAFE (default) asks only on consequential actions.
+     * floor (secrets) or a HIGH confirm (send/pay/delete/call tap
+     * always confirms); ASK asks on medium risk too; AUTO_SAFE
+     * (default) asks on HIGH + consequential actions.
+     *
+     * Round 3: HIGH previously fell through to ALLOW at AUTO_SAFE
+     * (only Brain.clarification's dead-end block stopped a bare
+     * dangerous TapText, and Multi/AppFlow/RepeatLast wrappers
+     * bypassed even that). Now HIGH ASKs, Multi recurses so a
+     * wrapped send/tap cannot launder to ALLOW, and
+     * [confirmQuestion] tells the engine exactly what to ask.
+     *
+     * ASK contract for the engine hook:
+     *  - confirmQuestion(cmd) != null: ask it (confirm(), which
+     *    listens earlyCommit=false and accepts only a pure yes)
+     *    BEFORE execute; on no, do not execute. On yes, execute
+     *    directly — do not re-run Brain.clarification, whose
+     *    dangerous-tap block is the pre-hook safety net.
+     *  - confirmQuestion(cmd) == null with ASK: execute() already
+     *    confirms internally (Security.confirmsInternally); do
+     *    not double-ask and do not block.
      */
     fun evaluate(
         cmd: AgentCommand,
         level: ApprovalLevel = ApprovalLevel.AUTO_SAFE
     ): GateVerdict {
-        // Deny floor: never, at any level.
-        when (cmd) {
-            is AgentCommand.TypeText ->
-                if (Security.isSensitive(cmd.text)) return GateVerdict.DENY
-            is AgentCommand.AppFlow ->
-                if (cmd.typeText != null &&
-                    Security.isSensitive(cmd.typeText)
-                ) return GateVerdict.DENY
-            is AgentCommand.ShareText ->
-                if (Security.isSensitive(cmd.text)) return GateVerdict.DENY
-            is AgentCommand.MemorySave ->
-                if (Security.isSensitive(cmd.text)) return GateVerdict.DENY
-            else -> Unit
-        }
+        // Deny floor: never, at any level. Security.risk rates every
+        // sensitive carrier NEVER and Multi inherits the riskiest
+        // part, so one check covers wrapped commands too.
         if (Security.risk(cmd) == Risk.NEVER) return GateVerdict.DENY
-        // Consequential: always ask (send/call/order/undo-toggle).
+        // HIGH (dangerous send/delete/pay/order/call tap): always
+        // ask, at every level including FULL.
+        if (Security.risk(cmd) == Risk.HIGH) return GateVerdict.ASK
+        // Consequential MEDIUM: send/call/order/delete/undo-toggle.
         val consequential = when (cmd) {
             is AgentCommand.WhatsAppMessage,
             is AgentCommand.CallContact,
-            is AgentCommand.ZomatoOrder -> true
+            is AgentCommand.ZomatoOrder,
+            is AgentCommand.ShareText,
+            is AgentCommand.MemoryForget -> true
             is AgentCommand.AppTask -> cmd.action.isUndoToggle
-            is AgentCommand.LaptopCommand -> listOf(
-                "delete", "remove", "shutdown", "restart", "install"
-            ).any { cmd.command.lowercase().contains(it) }
+            is AgentCommand.LaptopCommand ->
+                Security.isRiskyLaptopCommand(cmd.command)
+            // A wrapped consequential part makes the whole command
+            // ASK; confirmQuestion names only the parts execute()
+            // does not already confirm.
+            is AgentCommand.Multi ->
+                cmd.parts.any { evaluate(it, level) == GateVerdict.ASK }
             else -> false
         }
         if (consequential) return GateVerdict.ASK
-        if (level == ApprovalLevel.ASK &&
-            Security.risk(cmd) == Risk.MEDIUM
-        ) return GateVerdict.ASK
+        if (level == ApprovalLevel.ASK && Security.needsConfirm(cmd)) {
+            return GateVerdict.ASK
+        }
         return GateVerdict.ALLOW
+    }
+
+    /**
+     * Exact action descriptions the GATE must confirm before
+     * execute, because execute() has no internal confirm for them.
+     * Empty = nothing for the gate to ask (either ALLOW/DENY, or
+     * ASK satisfied by an internal confirm). Multi lists every
+     * such part so one yes never silently covers a second
+     * dangerous tap the question did not name.
+     */
+    fun gateConfirmActions(cmd: AgentCommand): List<String> = when {
+        evaluate(cmd) != GateVerdict.ASK -> emptyList()
+        Security.confirmsInternally(cmd) -> emptyList()
+        cmd is AgentCommand.Multi ->
+            cmd.parts.flatMap { gateConfirmActions(it) }
+        cmd is AgentCommand.TapText ->
+            listOf("screen la '${cmd.text}' button tap")
+        cmd is AgentCommand.AppFlow ->
+            listOf("'${cmd.appName}' la '${cmd.tapTarget}' tap")
+        cmd is AgentCommand.ZomatoOrder ->
+            listOf("'${cmd.dish}' Zomato cart la add (payment neeye dhaan)")
+        cmd is AgentCommand.MemoryForget ->
+            listOf("'${cmd.query}' memory delete")
+        // ASK-level MEDIUM (type/save-tap/routine/repeat...) and
+        // any future consequential command: name the command
+        // rather than asking a bare "confirm pannava?".
+        else -> listOf(Brain.describe(cmd) + " action")
+    }
+
+    /**
+     * The question the engine must ask before execute, naming the
+     * exact action(s) and target(s); null when the gate has
+     * nothing to ask. Contains "illa" so the barge-in echo guard
+     * recognises our own TTS; a bare/ambiguous reply must not pass
+     * (CommandParser.isYes pure-yes rule, earlyCommit=false).
+     */
+    fun confirmQuestion(cmd: AgentCommand): String? {
+        val actions = gateConfirmActions(cmd)
+        if (actions.isEmpty()) return null
+        return "Machi, " + actions.joinToString(", apram ") +
+            " pannava? Confirm pannu, aama illa nu sollu"
     }
 
     fun denyText(cmd: AgentCommand): String =

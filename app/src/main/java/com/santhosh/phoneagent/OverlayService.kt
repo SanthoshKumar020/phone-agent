@@ -3,6 +3,7 @@ package com.santhosh.phoneagent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -56,6 +57,13 @@ class OverlayService : Service() {
     private lateinit var engine: AgentEngine
 
     private val main = Handler(Looper.getMainLooper())
+    /** Pause gate: single-answer, supersede/dismiss/destroy = "no". */
+    private val confirmGate = ConfirmGate()
+    /** Annotation lifetime: clamped duration, expiry, generation. */
+    private val annotationGate = AnnotationGate()
+    /** hideForCapture callback owed to the vision caller. */
+    private var pendingCapture: (() -> Unit)? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
     @Volatile private var destroyed = false
     @Volatile private var explicitStatusUntilMs = 0L
     @Volatile private var pollOwnsPill = false
@@ -71,6 +79,8 @@ class OverlayService : Service() {
         engine = AgentEngine(this, voice) { question, onChoice ->
             showConfirm(question, onChoice)
         }
+        // Barge-in stops the task, not just the TTS (round 3).
+        voice.onBargeIn = { if (!destroyed) engine.stop() }
         if (Settings.canDrawOverlays(this)) {
             showBubble()
             main.postDelayed(statusPoll, POLL_MS)
@@ -79,15 +89,42 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        // A pending confirmation resolves "no" NOW, not at the
+        // engine's 30s timeout with its buttons already gone; a
+        // pending capture callback is owed, not dropped with the
+        // handler queue (vision caller would hang).
+        confirmGate.dismiss()
+        annotationGate.clear()
+        pendingCapture?.let { pendingCapture = null; try { it() } catch (_: Exception) {} }
         main.removeCallbacksAndMessages(null)
         removeView(bubble); bubble = null
         removeView(confirmPanel); confirmPanel = null
         removeView(statusPill); statusPill = null; statusText = null
         removeView(annotationView); annotationView = null
         // lateinit-safe: onCreate may have failed before voice init.
+        // Stop the task too, not just voice (same bug as MachiService).
+        if (::engine.isInitialized) try { engine.stop() } catch (_: Exception) {}
         if (::voice.isInitialized) try { voice.shutdown() } catch (_: Exception) {}
         if (instance === this) instance = null
         super.onDestroy()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Rotation: annotation bounds are screen coordinates from the
+        // old orientation — drawing them now circles the wrong
+        // thing. Clear; the next action re-annotates fresh. Bubble
+        // is clamped back on-screen. Confirm panel stays (its
+        // question is still valid; buttons remain reachable).
+        clearAnnotation()
+        val params = bubbleParams
+        val view = bubble
+        if (params != null && view != null) {
+            val dm = resources.displayMetrics
+            params.x = params.x.coerceIn(0, (dm.widthPixels - dp(64)).coerceAtLeast(0))
+            params.y = params.y.coerceIn(0, (dm.heightPixels - dp(64)).coerceAtLeast(0))
+            try { wm.updateViewLayout(view, params) } catch (_: Exception) {}
+        }
     }
 
     private fun removeView(v: View?) {
@@ -123,6 +160,7 @@ class OverlayService : Service() {
         val params = overlayParams(size, size, Gravity.TOP or Gravity.END).apply {
             x = 24; y = 300
         }
+        bubbleParams = params
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
         var downTime = 0L; var moved = false
         tv.setOnTouchListener { _, ev ->
@@ -172,7 +210,24 @@ class OverlayService : Service() {
         engine.stop()
         setBubble("🎤")
         clearAnnotation()
+        // Cancel must also kill the pause surface: a live ✓Aama
+        // panel lingering after Stop invites confirming a cancelled
+        // send/delete. Dismiss answers "no".
+        dismissConfirm()
         showStatus("■ Niruthiten machi", autoHideMs = 2500)
+    }
+
+    /**
+     * Remove the confirm panel, answering any pending question
+     * "no". Engine should also call this (companion facade) when a
+     * confirmation resolves by voice/timeout, so the panel never
+     * outlives its question.
+     */
+    fun dismissConfirm() {
+        main.post {
+            removeView(confirmPanel); confirmPanel = null
+            confirmGate.dismiss()
+        }
     }
 
     fun listenOnce() {
@@ -413,18 +468,23 @@ class OverlayService : Service() {
         }
     }
 
-    private val clearAnnotationRunnable = Runnable {
-        annotationView?.boxes = emptyList()
-        annotationView?.visibility = View.GONE
-    }
-
     private fun showBoxes(boxes: List<AnnotationBox>, durationMs: Long) {
         main.post {
             if (destroyed || !ensureAnnotationView()) return@post
+            // Clamped lifetime: a caller asking for 60s must not
+            // leave a stale target box over a changed screen.
+            val gen = annotationGate.show(durationMs, System.currentTimeMillis())
+                ?: return@post
             annotationView?.boxes = boxes
             if (!hiddenForCapture) annotationView?.visibility = View.VISIBLE
-            main.removeCallbacks(clearAnnotationRunnable)
-            main.postDelayed(clearAnnotationRunnable, durationMs)
+            main.postDelayed({
+                // Generation-guarded: this expiry must not wipe a
+                // newer annotation shown in the meantime.
+                if (annotationGate.clearIfCurrent(gen)) {
+                    annotationView?.boxes = emptyList()
+                    annotationView?.visibility = View.GONE
+                }
+            }, AnnotationGate.clampDuration(durationMs))
         }
     }
 
@@ -443,7 +503,7 @@ class OverlayService : Service() {
 
     fun clearAnnotation() {
         main.post {
-            main.removeCallbacks(clearAnnotationRunnable)
+            annotationGate.clear()
             annotationView?.boxes = emptyList()
             annotationView?.visibility = View.GONE
         }
@@ -463,15 +523,30 @@ class OverlayService : Service() {
             hiddenForCapture = true
             annotationView?.visibility = View.GONE
             statusPill?.visibility = View.GONE
-            main.postDelayed({ onHidden() }, 120)
+            // Superseded capture is owed its callback now (views are
+            // already hidden), never dropped; onDestroy flushes the
+            // latest one. Exactly one invocation per call.
+            pendingCapture?.let { try { it() } catch (_: Exception) {} }
+            pendingCapture = onHidden
+            main.postDelayed({
+                if (pendingCapture === onHidden) {
+                    pendingCapture = null
+                    onHidden()
+                }
+            }, 120)
         }
     }
 
     fun restoreAfterCapture() {
         main.post {
             hiddenForCapture = false
-            if (annotationView?.boxes?.isNotEmpty() == true) {
+            // Never resurrect boxes whose expiry passed while hidden.
+            if (annotationView?.boxes?.isNotEmpty() == true &&
+                annotationGate.isLive(System.currentTimeMillis())) {
                 annotationView?.visibility = View.VISIBLE
+            } else if (!annotationGate.isLive(System.currentTimeMillis())) {
+                annotationView?.boxes = emptyList()
+                annotationView?.visibility = View.GONE
             }
             if (System.currentTimeMillis() < explicitStatusUntilMs || pollOwnsPill) {
                 statusPill?.visibility = View.VISIBLE
@@ -490,12 +565,18 @@ class OverlayService : Service() {
             return
         }
         if (destroyed) { onChoice(false); return }
-        var answered = false
-        fun answer(v: Boolean) {
-            if (answered) return
-            answered = true
-            onChoice(v)
+        // Blank/control-only question: never render an empty panel
+        // with a ✓Aama button — fail safe "no" without showing it.
+        if (!ConfirmText.isAnswerable(question)) {
+            LogBus.log("Confirm question blank/unanswerable — answering no")
+            onChoice(false); return
         }
+        // Superseding answers the previous question "no" at once
+        // (its waiter must not hang to the engine timeout), and the
+        // generation ties this panel's buttons/auto-dismiss to THIS
+        // question only — a stale surface cannot confirm a newer
+        // send/delete.
+        val gen = confirmGate.begin(onChoice)
         removeView(confirmPanel)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -506,10 +587,21 @@ class OverlayService : Service() {
                 setStroke(2, Color.parseColor("#592EFF"))
             }
         }
+        // Fixed header the question content cannot imitate, then
+        // the sanitized/capped question naming the exact action +
+        // target (full text is spoken; cap keeps buttons on-panel).
         panel.addView(TextView(this).apply {
-            text = question
+            text = "⚠ Confirm pannu machi — idhu dhaan nadakkum:"
+            setTextColor(Color.parseColor("#FFB300"))
+            textSize = 14f
+            setPadding(0, 0, 0, 12)
+        })
+        panel.addView(TextView(this).apply {
+            text = ConfirmText.sanitize(question)
             setTextColor(Color.WHITE)
             textSize = 16f
+            maxLines = 10
+            ellipsize = android.text.TextUtils.TruncateAt.END
         })
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -523,8 +615,10 @@ class OverlayService : Service() {
                 cornerRadius = 28f; setColor(Color.parseColor(color))
             }
             setOnClickListener {
-                removeView(confirmPanel); confirmPanel = null
-                answer(value)
+                if (confirmPanel === panel) {
+                    removeView(panel); confirmPanel = null
+                }
+                confirmGate.answer(gen, value)
             }
         }
         row.addView(choiceButton("✓ Aama", "#2E9260", true).apply {
@@ -542,17 +636,19 @@ class OverlayService : Service() {
         try { wm.addView(panel, params) } catch (e: Exception) {
             LogBus.log("Confirm panel failed: ${e.message}")
             confirmPanel = null
-            answer(false)
+            confirmGate.answer(gen, false)
             return
         }
-        // Auto-dismiss after 30s as "no" (engine also times out as
-        // "no"; first answer wins either way, never auto-yes).
-        panel.postDelayed({
+        // Auto-dismiss as "no" within the engine's 30s timeout, via
+        // the main handler (a detached view's postDelayed may never
+        // run) and generation-guarded (never dismisses a newer
+        // question's panel). First answer wins; never auto-yes.
+        main.postDelayed({
             if (confirmPanel === panel) {
                 removeView(panel); confirmPanel = null
-                answer(false)
             }
-        }, 31000)
+            confirmGate.answer(gen, false)
+        }, ConfirmGate.AUTO_DISMISS_MS)
     }
 
     companion object {
@@ -576,6 +672,9 @@ class OverlayService : Service() {
         }
 
         fun clearAnnotation() = instance?.clearAnnotation()
+
+        /** Kill the pause surface (pending question answers "no"). */
+        fun dismissConfirm() = instance?.dismissConfirm()
 
         fun hideForCapture(onHidden: () -> Unit) {
             val svc = instance

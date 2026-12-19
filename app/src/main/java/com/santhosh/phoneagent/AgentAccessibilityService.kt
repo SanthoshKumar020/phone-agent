@@ -216,7 +216,7 @@ class AgentAccessibilityService : AccessibilityService() {
     // ------------------------------------------------------------ snapshot
 
     private fun rebuildIfDirty() {
-        if (dirty) rebuild()
+        if (dirty) rebuild(onlyIfDirty = true)
     }
 
     /** Force a fresh pruned snapshot now (synchronous, capped traversal). */
@@ -227,16 +227,24 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** Current pruned snapshot, rebuilding first if events dirtied it. */
     fun snapshot(): List<NodeSnapshot> {
-        if (dirty) rebuild()
+        if (dirty) rebuild(onlyIfDirty = true)
         return snapshots
     }
 
     private val rebuildLock = Object()
 
-    private fun rebuild() {
+    private fun rebuild(onlyIfDirty: Boolean = false) {
         // Worker lookups and the debounced main-thread rebuild must not
         // interleave and let an older snapshot overwrite a newer one.
-        synchronized(rebuildLock) { rebuildLocked() }
+        synchronized(rebuildLock) {
+            // Recheck under the lock: if the background rebuild we
+            // queued behind already cleared dirty, the snapshot is
+            // fresh — a second full traversal here is pure latency.
+            // A new event during that rebuild sets dirty again, and
+            // then we do rebuild.
+            if (onlyIfDirty && !dirty) return
+            rebuildLocked()
+        }
     }
 
     private fun rebuildLocked() {
@@ -246,6 +254,10 @@ class AgentAccessibilityService : AccessibilityService() {
             synchronized(cacheLock) { clearCacheLocked(pkg) }
             return
         }
+        // Measured rebuild cost (traversal + hoisting + indexing),
+        // recorded at the end; the own-package early return above
+        // is not a rebuild and is not counted.
+        val rebuildT0 = System.nanoTime()
 
         val out = ArrayList<NodeSnapshot>(128)
         val seen = HashSet<String>()
@@ -370,6 +382,7 @@ class AgentAccessibilityService : AccessibilityService() {
             snapshotGeneration++
             cacheLock.notifyAll()
         }
+        Latency.record(Latency.Stage.TREE_REBUILD, System.nanoTime() - rebuildT0)
     }
 
     /** Pruned nodes only (visible, labelled or interactive). */
@@ -515,6 +528,18 @@ class AgentAccessibilityService : AccessibilityService() {
     fun findNode(query: String): AccessibilityNodeInfo? = findSnapshot(query)?.node
 
     private fun findSnapshot(query: String): NodeSnapshot? {
+        // Measured lookup cost. Includes a synchronous rebuild when
+        // the tree was dirty (that overlap is deliberate: it shows
+        // which lookups pay for the rebuild).
+        val t0 = System.nanoTime()
+        try {
+            return findSnapshotInner(query)
+        } finally {
+            Latency.record(Latency.Stage.LOOKUP, System.nanoTime() - t0)
+        }
+    }
+
+    private fun findSnapshotInner(query: String): NodeSnapshot? {
         val q = normalizeKey(query)
         if (q.isEmpty()) return null
         repeat(2) { attempt ->
@@ -684,6 +709,15 @@ class AgentAccessibilityService : AccessibilityService() {
      * (the row itself over a small badge with the same text).
      */
     fun findExactSnapshot(query: String): NodeSnapshot? {
+        val t0 = System.nanoTime()
+        try {
+            return findExactSnapshotInner(query)
+        } finally {
+            Latency.record(Latency.Stage.LOOKUP, System.nanoTime() - t0)
+        }
+    }
+
+    private fun findExactSnapshotInner(query: String): NodeSnapshot? {
         val q = normalizeKey(query)
         if (q.isEmpty()) return null
         repeat(2) { attempt ->

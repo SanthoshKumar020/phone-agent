@@ -70,6 +70,147 @@ object MachiStatus{
  @Synchronized fun newTurn():Long{turnId++;return turnId}
  fun isCurrent(id:Long)=id==turnId
 }
+/**
+ * Pause-before-send/delete gate for one confirmation surface
+ * (overlay panel or in-app dialog). Pure logic, JVM-testable:
+ * tests/Round3OverlayTest.kt.
+ *
+ * Invariants: exactly one answer per question (first wins);
+ * beginning a new question answers the superseded one "no"
+ * immediately instead of orphaning its waiter; dismiss (cancel /
+ * auto-dismiss timeout / destroy) always answers "no", never yes;
+ * a stale surface from an older generation cannot answer the
+ * current question; a throwing callback is isolated.
+ */
+class ConfirmGate {
+    private var pending: ((Boolean) -> Unit)? = null
+    private var generation = 0L
+
+    /** Start a question; returns its generation. Superseded = "no". */
+    fun begin(onChoice: (Boolean) -> Unit): Long {
+        val superseded: ((Boolean) -> Unit)?
+        val gen: Long
+        synchronized(this) {
+            superseded = pending
+            pending = onChoice
+            generation++
+            gen = generation
+        }
+        // Outside the lock, isolated: a dead-activity/engine callback
+        // must not break the new question.
+        try { superseded?.invoke(false) } catch (_: Throwable) {}
+        return gen
+    }
+
+    /** Answer only if [gen] is still the live question. */
+    fun answer(gen: Long, value: Boolean): Boolean {
+        val cb: (Boolean) -> Unit
+        synchronized(this) {
+            if (gen != generation) return false
+            cb = pending ?: return false
+            pending = null
+        }
+        try { cb(value) } catch (_: Throwable) {}
+        return true
+    }
+
+    /** Cancel/timeout/destroy: current question resolves "no". */
+    fun dismiss(): Boolean {
+        val gen = synchronized(this) { generation }
+        return answer(gen, false)
+    }
+
+    @Synchronized fun isPending(): Boolean = pending != null
+
+    companion object {
+        /** Surface auto-dismiss; engine confirm times out "no" at 30s,
+         *  so the buttons must not outlive it and look accepted. */
+        const val AUTO_DISMISS_MS = 30_000L
+    }
+}
+
+/**
+ * Confirm-question display text. The question embeds user/screen-
+ * derived content (message body, contact name) — untrusted for
+ * display purposes: control/bidi characters could visually spoof
+ * what is being confirmed, and unbounded length can push the
+ * ✓/✕ buttons off the panel. Full text is spoken by the engine;
+ * the surface shows this sanitized, capped version under a fixed
+ * header the content cannot imitate.
+ */
+object ConfirmText {
+    const val MAX_CHARS = 700
+
+    fun sanitize(question: String): String {
+        val cleaned = buildString {
+            for (ch in question) {
+                when {
+                    ch == '\r' -> append('\n')
+                    ch == '\n' -> append('\n')
+                    // ISO controls + bidi overrides/isolates + BOM:
+                    // display spoofing, never legitimate in a question.
+                    ch.isISOControl() -> Unit
+                    ch in '\u202A'..'\u202E' || ch in '\u2066'..'\u2069' ||
+                        ch == '\uFEFF' -> Unit
+                    else -> append(ch)
+                }
+            }
+        }.replace(Regex("\n{3,}"), "\n\n").trim()
+        return if (cleaned.length <= MAX_CHARS) cleaned
+        else cleaned.take(MAX_CHARS) +
+            "\n… (meedhi full-a voice la solliyachu machi, screen layum paaru)"
+    }
+
+    /** Blank/control-only questions must never show a ✓Aama button. */
+    fun isAnswerable(question: String): Boolean = sanitize(question).isNotBlank()
+}
+
+/**
+ * Annotation (target box / Set-of-Marks) lifetime. Pure logic,
+ * JVM-testable: durations are clamped so a stale box cannot sit
+ * over a changed screen indefinitely; expiry is checkable so
+ * restore-after-capture cannot resurrect dead boxes; generation
+ * guards a delayed clear runnable from wiping a newer annotation.
+ */
+class AnnotationGate {
+    private var generation = 0L
+    private var expiresAtMs = 0L
+
+    /** Begin showing; null when [durationMs] is non-positive. */
+    @Synchronized
+    fun show(durationMs: Long, nowMs: Long): Long? {
+        val clamped = clampDuration(durationMs)
+        if (clamped == 0L) return null
+        generation++
+        expiresAtMs = nowMs + clamped
+        return generation
+    }
+
+    @Synchronized
+    fun clear() {
+        generation++
+        expiresAtMs = 0L
+    }
+
+    /** Delayed expiry runnable: clear only its own generation. */
+    @Synchronized
+    fun clearIfCurrent(gen: Long): Boolean {
+        if (gen != generation) return false
+        expiresAtMs = 0L
+        return true
+    }
+
+    @Synchronized
+    fun isLive(nowMs: Long): Boolean = expiresAtMs > nowMs
+
+    companion object {
+        const val MIN_MS = 300L
+        const val MAX_MS = 8_000L
+        fun clampDuration(durationMs: Long): Long =
+            if (durationMs <= 0) 0L else durationMs.coerceIn(MIN_MS, MAX_MS)
+    }
+}
+
 /** Privacy dashboard log: what left device, when, where. Local only, user-clearable. */
 object PrivacyLog{
  private fun sp(c:Context)=c.getSharedPreferences("machi_privacy",Context.MODE_PRIVATE)

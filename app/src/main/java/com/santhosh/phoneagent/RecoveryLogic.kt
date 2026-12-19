@@ -821,3 +821,209 @@ object RecoveryLogic {
         screenWidth > 0 && x >= screenWidth * 0.30f && x <= screenWidth * 0.78f &&
             min(x, screenWidth.toFloat()) == x
 }
+
+/**
+ * Measured-latency recorder (round 3). Skydive parity claims need
+ * numbers measured on the device, not estimates: callers wrap the
+ * work they already do with System.nanoTime() (monotonic, immune to
+ * wall-clock changes) and hand the duration here. This object only
+ * aggregates — it never reads a clock itself, so every number it
+ * prints traces back to a real measured interval, and the maths is
+ * JVM-testable (tests/Round3LatencyTest.kt).
+ *
+ * Overhead contract (hot path = [record]):
+ *  - two nanoTime calls at the call site, then one uncontended
+ *    monitor entry and a few primitive-array writes here;
+ *  - no allocation in [record] (preallocated rings, enum ordinal
+ *    indexing), no string formatting until [summaryLine], which the
+ *    engine calls once per command after execution finishes;
+ *  - no extra accessibility-tree traversals: timestamps wrap
+ *    existing parse/resolve/act/rebuild/lookup calls only.
+ *
+ * Stage semantics:
+ *  - PARSE / PARSE_LLM / RESOLVE / ACT / TOTAL are per-command:
+ *    [beginCommand] clears their slots so a command that never
+ *    resolves a contact cannot inherit the previous command's
+ *    resolve number. ACT/TOTAL include settle waits and user
+ *    confirmation time — the summary says so.
+ *  - TREE_REBUILD / LOOKUP are background costs (event-driven
+ *    rebuilds, predicate-wait lookups) shown as cumulative
+ *    avg/p95/n. A LOOKUP that finds the tree dirty pays a
+ *    synchronous rebuild, so LOOKUP and TREE_REBUILD overlap by
+ *    design; stages are not claimed to sum to TOTAL.
+ * Percentiles use the last [RING] samples per stage (nearest-rank);
+ * count/avg/min/max are cumulative since process start (or [reset]).
+ */
+object Latency {
+
+    enum class Stage(val label: String, val perCommand: Boolean) {
+        PARSE("parse", true),
+        PARSE_LLM("llm", true),
+        RESOLVE("resolve", true),
+        ACT("act", true),
+        TOTAL("total", true),
+        TREE_REBUILD("tree_rebuild", false),
+        LOOKUP("lookup", false)
+    }
+
+    data class Stats(
+        val count: Long,
+        val avgNs: Long,
+        val minNs: Long,
+        val maxNs: Long,
+        val p50Ns: Long,
+        val p95Ns: Long
+    )
+
+    private const val RING = 64
+    private val stageCount = Stage.entries.size
+    private val counts = LongArray(stageCount)
+    private val sums = LongArray(stageCount)
+    private val mins = LongArray(stageCount) { Long.MAX_VALUE }
+    private val maxs = LongArray(stageCount)
+    private val rings = Array(stageCount) { LongArray(RING) }
+    private val ringPos = IntArray(stageCount)
+    private val ringFilled = IntArray(stageCount)
+    /** Per-command slot per stage; -1 = not recorded this command. */
+    private val slots = LongArray(stageCount) { -1L }
+
+    /** Start a command: clear per-command slots, keep aggregates. */
+    @Synchronized
+    fun beginCommand() {
+        slots.fill(-1L)
+    }
+
+    /**
+     * Record one measured duration. Negative values (clock anomaly)
+     * are ignored entirely; zero is a real sample.
+     */
+    @Synchronized
+    fun record(stage: Stage, durationNs: Long) {
+        if (durationNs < 0) return
+        val i = stage.ordinal
+        counts[i]++
+        sums[i] += durationNs
+        if (durationNs < mins[i]) mins[i] = durationNs
+        if (durationNs > maxs[i]) maxs[i] = durationNs
+        rings[i][ringPos[i]] = durationNs
+        ringPos[i] = (ringPos[i] + 1) % RING
+        if (ringFilled[i] < RING) ringFilled[i]++
+        if (stage.perCommand) slots[i] = durationNs
+    }
+
+    @Synchronized
+    fun stats(stage: Stage): Stats? {
+        val i = stage.ordinal
+        if (counts[i] == 0L) return null
+        val sorted = rings[i].copyOf(ringFilled[i]).also { it.sort() }
+        return Stats(
+            count = counts[i],
+            avgNs = sums[i] / counts[i],
+            minNs = mins[i],
+            maxNs = maxs[i],
+            p50Ns = percentile(sorted, 50),
+            p95Ns = percentile(sorted, 95)
+        )
+    }
+
+    /** Nearest-rank percentile over an ascending-sorted sample. */
+    private fun percentile(sorted: LongArray, p: Int): Long {
+        if (sorted.isEmpty()) return 0L
+        val rank = (p * sorted.size + 99) / 100 // ceil(p/100 * n)
+        return sorted[rank.coerceIn(1, sorted.size) - 1]
+    }
+
+    /**
+     * One log line for the command that just ran, or null if nothing
+     * was ever recorded. The "measured" wording is deliberate: these
+     * are device-clock durations, never estimates.
+     */
+    @Synchronized
+    fun summaryLine(): String? {
+        val commandParts = Stage.entries
+            .filter { it.perCommand && slots[it.ordinal] >= 0 }
+            .map { "${it.label}=${formatDuration(slots[it.ordinal])}" }
+        val aggregateParts = Stage.entries
+            .filter { !it.perCommand }
+            .mapNotNull { stage ->
+                stats(stage)?.let { s ->
+                    "${stage.label} avg=${formatDuration(s.avgNs)} " +
+                        "p95=${formatDuration(s.p95Ns)} n=${s.count}"
+                }
+            }
+        if (commandParts.isEmpty() && aggregateParts.isEmpty()) return null
+        val sb = StringBuilder("Latency measured: ")
+        if (commandParts.isNotEmpty()) {
+            sb.append(commandParts.joinToString(" "))
+            val actOrTotal = slots[Stage.ACT.ordinal] >= 0 ||
+                slots[Stage.TOTAL.ordinal] >= 0
+            if (actOrTotal) sb.append(" (act/total incl. waits+confirm)")
+        }
+        if (aggregateParts.isNotEmpty()) {
+            if (commandParts.isNotEmpty()) sb.append(" | ")
+            sb.append(aggregateParts.joinToString(" | "))
+        }
+        return sb.toString()
+    }
+
+    /** Test hook / fresh start: drop slots and aggregates. */
+    @Synchronized
+    fun reset() {
+        counts.fill(0L)
+        sums.fill(0L)
+        mins.fill(Long.MAX_VALUE)
+        maxs.fill(0L)
+        ringPos.fill(0)
+        ringFilled.fill(0)
+        slots.fill(-1L)
+    }
+
+    /** 45us / 12.3ms / 2.1s — one decimal, ASCII only, locale-free. */
+    fun formatDuration(ns: Long): String {
+        val v = max(0L, ns)
+        return when {
+            v < 1_000_000L -> "${v / 1_000}us"
+            v < 1_000_000_000L -> {
+                val tenths = (v + 50_000L) / 100_000L
+                "${tenths / 10}.${tenths % 10}ms"
+            }
+            else -> {
+                val tenths = (v + 50_000_000L) / 100_000_000L
+                "${tenths / 10}.${tenths % 10}s"
+            }
+        }
+    }
+}
+
+/**
+ * Single-answer gate for confirmation / voice-choice waits: the
+ * first answer (overlay tap or spoken yes/no) wins, everything
+ * after [close] (timeout, stop, already answered) is rejected, so
+ * a late callback can never resurrect a finished confirmation.
+ * Pure logic, JVM-tested in tests/Round3LatencyTest.kt; the engine
+ * owns the actual waiting and listening around it.
+ */
+class SingleAnswerGate<T> {
+    @Volatile
+    private var value: T? = null
+
+    @Volatile
+    var closed: Boolean = false
+        private set
+
+    /** True if this answer was accepted (first, before close). */
+    @Synchronized
+    fun tryAnswer(answer: T): Boolean {
+        if (closed || value != null) return false
+        value = answer
+        return true
+    }
+
+    /** Idempotent. After close, [tryAnswer] always rejects. */
+    @Synchronized
+    fun close() {
+        closed = true
+    }
+
+    fun answer(): T? = value
+}

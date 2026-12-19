@@ -41,6 +41,14 @@ import java.util.Locale
  * it. This is not guaranteed-offline STT; that needs sherpa-onnx
  * IndicConformer (WAKE-OFFLINE.md §5).
  */
+/**
+ * onError message delivered to a LISTEN session preempted by a newer
+ * mic owner. Callers that have a parallel answer path (MachiService
+ * confirm fallback vs the engine's own confirm listen) must treat
+ * this as "someone else is listening now", not as a user answer.
+ */
+const val VOICE_PREEMPTED_MSG = "Mic vera velai ku poachu machi"
+
 class VoiceManager(private val ctx: Context) {
 
     private val main = Handler(Looper.getMainLooper())
@@ -53,10 +61,22 @@ class VoiceManager(private val ctx: Context) {
         private set
     /** Speculative partial transcript hook (pre-resolve app/contact). */
     var onPartial: ((String) -> Unit)? = null
-    /** Called after a barge-in stop phrase cut TTS short. */
+    /**
+     * Called after a barge-in stop phrase cut TTS short. Owners must
+     * wire this to actually stop the task (MachiService wires
+     * engine.stop()); without it barge-in only silences TTS while
+     * the task keeps acting — it was unwired everywhere before
+     * round 3.
+     */
     var onBargeIn: (() -> Unit)? = null
-    /** Barge-in listener runs for replies at least this long. */
-    var bargeInMinChars = 60
+    /**
+     * Barge-in listener runs for replies at least this long. Short
+     * status chirps ("YouTube open pandren") get no listener:
+     * recognizer spin-up + own-voice echo risk outweigh interrupting
+     * a ~1s utterance, and the wake loop covers stop during silent
+     * execution. Confirm/choice questions and long replies clear 40.
+     */
+    var bargeInMinChars = 40
 
     private class Session(
         val turnId: Long,
@@ -83,8 +103,15 @@ class VoiceManager(private val ctx: Context) {
     @Volatile private var utteranceId = ""
     /** Set by shutdown(); a dead manager must never take the mic/TTS floor again. */
     @Volatile private var shutDown = false
-    /** Latest-speak-wins generation; stale speak/poll work drops itself. */
-    private val speakGen = java.util.concurrent.atomic.AtomicLong(0)
+    /**
+     * Latest-speak-wins generation; stale speak/poll work drops
+     * itself. stopSpeaking() invalidates it, so a speakAndThen
+     * continuation pending at barge-in/manual-stop time never fires
+     * (round 3: previously only a newer speak() superseded it, so
+     * "vendam" during the confirm question still started the
+     * confirm listen afterwards).
+     */
+    private val speakGate = SpeakGate()
 
     init {
         tts = TextToSpeech(ctx.applicationContext) { status ->
@@ -119,9 +146,9 @@ class VoiceManager(private val ctx: Context) {
     fun speak(text: String) {
         if (shutDown) return
         LogBus.log("Speak: $text")
-        val gen = speakGen.incrementAndGet()
+        val gen = speakGate.next()
         main.post {
-            if (shutDown || gen != speakGen.get()) return@post // superseded
+            if (shutDown || !speakGate.isCurrent(gen)) return@post // superseded/stopped
             // A spoken reply outranks standby wake and any barge
             // listener; a live command listen is cancelled first so
             // our own voice is never transcribed as a command.
@@ -152,7 +179,9 @@ class VoiceManager(private val ctx: Context) {
                 MachiMic.fsm.release(turn)
                 return@post
             }
-            if (text.length >= bargeInMinChars || onBargeIn != null) {
+            // Length gate only: wiring onBargeIn must not suddenly
+            // spawn a recognizer for every short status chirp.
+            if (text.length >= bargeInMinChars) {
                 // Small delay: let TTS onset pass before listening,
                 // so the first syllable of our own voice is not
                 // treated as the user barging in.
@@ -164,14 +193,15 @@ class VoiceManager(private val ctx: Context) {
     fun speakAndThen(text: String, delayMs: Long = 1400, then: () -> Unit) {
         if (shutDown) return
         speak(text)
-        val gen = speakGen.get()
+        val gen = speakGate.current()
         val earliest = System.currentTimeMillis() + delayMs
         val deadline = earliest + 5_000
         fun poll() {
-            // Superseded by a newer speak() or shut down: this
-            // continuation must not stopSpeaking() the newer reply
-            // nor fire listen/confirm callbacks from a dead manager.
-            if (shutDown || gen != speakGen.get()) return
+            // Superseded by a newer speak(), stopped (barge-in /
+            // manual stopSpeaking invalidates the gate), or shut
+            // down: this continuation must not fire listen/confirm
+            // callbacks after the user already said stop.
+            if (shutDown || !speakGate.isCurrent(gen)) return
             val now = System.currentTimeMillis()
             if ((!speaking && now >= earliest) || now >= deadline) {
                 stopSpeaking() // also kills any barge listener, frees mic
@@ -199,8 +229,16 @@ class VoiceManager(private val ctx: Context) {
         }
     }
 
-    /** Barge-in / manual stop: stop TTS immediately, free the floor. */
+    /**
+     * Barge-in / manual stop: stop TTS immediately, free the floor,
+     * and invalidate the speak gate so no pending speakAndThen
+     * continuation (confirm/command listen) fires after the stop.
+     * The speakAndThen poll itself calls this right before firing
+     * its continuation in the same invocation, so the natural-
+     * finish path is unaffected.
+     */
     fun stopSpeaking() {
+        speakGate.invalidate()
         try { tts?.stop() } catch (_: Exception) {}
         speaking = false
         utteranceId = "" // late onDone for this utterance is now stale
@@ -233,7 +271,10 @@ class VoiceManager(private val ctx: Context) {
         if (BargeInDetector.isStop(heard, spokenText)) {
             LogBus.log("Barge-in stop: \"$heard\"")
             stopSpeaking()
-            onBargeIn?.invoke()
+            // Owner's stop handler must not crash the recognizer callback.
+            try { onBargeIn?.invoke() } catch (e: Exception) {
+                LogBus.log("onBargeIn failed: ${e.message}")
+            }
         } else if (restart && speaking) {
             // Recognizer endpointed on our own TTS; keep listening
             // for a real stop while the reply continues.
@@ -505,7 +546,7 @@ class VoiceManager(private val ctx: Context) {
                 // forever (e.g. speak() force-releasing a pending
                 // confirmation listen). WAKE sessions always pass
                 // onPreempted, so they never get a spurious error.
-                try { s.onError("Mic vera velai ku poachu machi") } catch (_: Exception) {}
+                try { s.onError(VOICE_PREEMPTED_MSG) } catch (_: Exception) {}
             }
         }
     }
@@ -529,7 +570,7 @@ class VoiceManager(private val ctx: Context) {
 
     fun shutdown() {
         shutDown = true
-        speakGen.incrementAndGet() // drop pending speak/poll work
+        speakGate.invalidate() // drop pending speak/poll work
         // Release a live LISTEN/WAKE floor too: cancelling only the
         // recognizer left MachiMic owned by this dead manager, so a
         // later SPEAK (which cannot preempt LISTEN) was dropped

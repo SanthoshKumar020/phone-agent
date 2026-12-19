@@ -27,6 +27,10 @@ class MainActivity : Activity() {
     private lateinit var engine: AgentEngine
     /** Our LogBus listener, so onDestroy clears only our own. */
     private var logListener: ((String) -> Unit)? = null
+    /** Pause gate for the in-app confirm dialog (same rules as overlay). */
+    private val confirmGate = ConfirmGate()
+    private var confirmDialog: android.app.AlertDialog? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,17 +45,43 @@ class MainActivity : Activity() {
             // Engine asks async; if the user already left/finished
             // this activity, showing a dialog BadToken-crashes.
             // Answer "no" instead — confirmation never defaults yes.
-            if (isFinishing || isDestroyed) { onChoice(false); return@AgentEngine }
+            // Blank question likewise: no empty dialog with ✓Aama.
+            if (isFinishing || isDestroyed ||
+                !ConfirmText.isAnswerable(question)) {
+                onChoice(false); return@AgentEngine
+            }
+            // Supersede answers the old question "no" at once; the
+            // generation ties this dialog to THIS question only.
+            val gen = confirmGate.begin(onChoice)
+            confirmDialog?.dismiss()
             try {
-                android.app.AlertDialog.Builder(this)
-                    .setTitle("Confirm pannu machi")
-                    .setMessage(question)
-                    .setPositiveButton("✓ Aama") { _, _ -> onChoice(true) }
-                    .setNegativeButton("✕ Vendaam") { _, _ -> onChoice(false) }
+                val dialog = android.app.AlertDialog.Builder(this)
+                    .setTitle("⚠ Confirm pannu machi — idhu dhaan nadakkum")
+                    .setMessage(ConfirmText.sanitize(question))
+                    .setPositiveButton("✓ Aama") { _, _ ->
+                        confirmGate.answer(gen, true)
+                    }
+                    .setNegativeButton("✕ Vendaam") { _, _ ->
+                        confirmGate.answer(gen, false)
+                    }
                     .setCancelable(false)
-                    .show()
-            } catch (_: Exception) { onChoice(false) }
+                    .create()
+                confirmDialog = dialog
+                dialog.show()
+                // Auto-dismiss as "no" within the engine's 30s
+                // timeout: a dialog left up after the engine gave
+                // up makes a late ✓Aama tap look accepted when
+                // nothing was sent.
+                mainHandler.postDelayed({
+                    if (confirmDialog === dialog) {
+                        dialog.dismiss(); confirmDialog = null
+                    }
+                    confirmGate.answer(gen, false)
+                }, ConfirmGate.AUTO_DISMISS_MS)
+            } catch (_: Exception) { confirmGate.answer(gen, false) }
         }
+        // Barge-in stops the task, not just the TTS (round 3).
+        voice.onBargeIn = { if (!isDestroyed) engine.stop() }
         buildUi()
         val listener: (String) -> Unit = { text -> runOnUiThread { logView.text = text } }
         logListener = listener
@@ -65,6 +95,12 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // Pending confirmation resolves "no" now (rotation/leaving
+        // must not leave a live ✓Aama or hang the engine waiter),
+        // and the dialog window must not leak.
+        confirmGate.dismiss()
+        confirmDialog?.dismiss(); confirmDialog = null
+        mainHandler.removeCallbacksAndMessages(null)
         // Rotation: old onDestroy can run after the new activity
         // installed its listener — clear only if it is still ours.
         if (LogBus.listener === logListener) LogBus.listener = null
@@ -180,7 +216,20 @@ class MainActivity : Activity() {
                 return
             }
             Toast.makeText(this, "▶ $c", Toast.LENGTH_SHORT).show()
-            if (c.equals("stop", true) || c.contains("vendam", true)) engine.stop()
+            // A typed stop is a cancel, not a new command: stop,
+            // clear annotation + pause surface (pending = "no"),
+            // and do not re-dispatch it into the pipeline. A mere
+            // "vendam" inside a message ("vendam nu message pannu")
+            // is content, not a stop — isStopPhrase decides.
+            if (CommandParser.isStopPhrase(c)) {
+                engine.stop()
+                OverlayService.clearAnnotation()
+                OverlayService.dismissConfirm()
+                confirmGate.dismiss()
+                confirmDialog?.dismiss(); confirmDialog = null
+                refreshStatus()
+                return
+            }
             engine.handleUtterance(c)
             refreshStatus()
         }
@@ -257,7 +306,21 @@ class MainActivity : Activity() {
                 .setMessage(if (events.isEmpty()) "Onnum veliya pogala machi. Local commands phone laye."
                     else events.takeLast(20).joinToString("\n"))
                 .setPositiveButton("OK", null)
-                .setNegativeButton("Log clear pannu") { _, _ -> PrivacyLog.clear(this) }
+                .setNegativeButton("Log clear pannu") { _, _ ->
+                    // Pause before delete: name exactly what goes.
+                    val n = PrivacyLog.events(this).size
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("⚠ Privacy log delete pannava?")
+                        .setMessage("$n log entries ellame delete aagum machi. " +
+                            "Thirumba varadhu. Nejama delete pannava?")
+                        .setPositiveButton("Delete pannu") { _, _ ->
+                            PrivacyLog.clear(this)
+                            Toast.makeText(this, "Privacy log delete aachu",
+                                Toast.LENGTH_SHORT).show()
+                        }
+                        .setNegativeButton("✕ Vendaam", null)
+                        .show()
+                }
                 .show()
         })
         val qrInput = EditText(this).apply { hint = "QR payload paste pannu: machi://pair?ip=..&code=.."; setTextColor(Color.WHITE) }
@@ -275,7 +338,20 @@ class MainActivity : Activity() {
              .setMessage("Facts:\n"+(if(facts.isEmpty())"illa" else facts.joinToString("\n"))+
                "\n\nReminders:\n"+(if(rems.isEmpty())"illa" else rems.joinToString("\n"){it.text}))
              .setPositiveButton("OK",null)
-             .setNegativeButton("Ellame delete"){_,_->MemoryManager.clearAll(this);Toast.makeText(this,"Memory delete aachu",Toast.LENGTH_SHORT).show()}
+             .setNegativeButton("Ellame delete"){_,_->
+               // Pause before permanent delete: second surface
+               // naming exactly what will be lost. One tap on a
+               // list dialog must never wipe all memory.
+               android.app.AlertDialog.Builder(this)
+                .setTitle("⚠ Ellame delete pannava machi?")
+                .setMessage("${facts.size} facts + ${rems.size} reminders " +
+                    "ellame permanent-a delete aagum. Thirumba varadhu. " +
+                    "Nejama delete pannava?")
+                .setPositiveButton("Delete pannu"){_,_->
+                    MemoryManager.clearAll(this)
+                    Toast.makeText(this,"Memory delete aachu",Toast.LENGTH_SHORT).show()}
+                .setNegativeButton("✕ Vendaam",null)
+                .show()}
              .show()})
 
         val help = TextView(this).apply {

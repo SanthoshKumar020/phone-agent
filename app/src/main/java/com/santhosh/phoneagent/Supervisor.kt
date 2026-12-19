@@ -232,6 +232,101 @@ object MacroReplay {
         macro.steps.getOrNull(index)
 }
 
+/**
+ * Latest-speak-wins generation gate (pure logic, JVM-testable).
+ * VoiceManager takes [next] on every speak(); a speakAndThen
+ * continuation captures [current] and must drop itself when the
+ * gate has moved on. [invalidate] is the stop path: barge-in /
+ * manual stopSpeaking() invalidates, so a pending continuation
+ * (confirm listen, command listen) can never fire after the user
+ * already said stop — previously stopSpeaking() left the
+ * generation untouched and the continuation fired anyway.
+ */
+class SpeakGate {
+    private val gen = java.util.concurrent.atomic.AtomicLong(0)
+    fun next(): Long = gen.incrementAndGet()
+    fun current(): Long = gen.get()
+    fun isCurrent(g: Long): Boolean = g == gen.get()
+    fun invalidate() { gen.incrementAndGet() }
+}
+
+enum class TakeoverEvent { CLICK, SCROLL, TEXT_CHANGE, FOCUS, WINDOW }
+
+/**
+ * User-touch takeover classifier (pure logic, JVM-testable).
+ *
+ * The agent's own taps/scrolls generate the same accessibility
+ * CLICKED/SCROLLED events as the user's fingers, so timing against
+ * the agent's own recorded actions is the only discriminator
+ * available without touch-exploration mode (which would change how
+ * the user's touches are delivered — not safe to enable blind).
+ * Rules, deliberately conservative (a false positive stops a task
+ * the user wanted; a false negative lets the agent fight the user
+ * for one more step, and voice/overlay stop still work):
+ *  - only while the agent is busy, only in another app's package;
+ *  - CLICK counts only if no agent action in the last
+ *    [agentActionWindowMs] (the agent's own click echo lands fast);
+ *  - SCROLL needs two events within [scrollPairMs], both at least
+ *    [scrollAgentWindowMs] after the last agent action (agent
+ *    scroll gestures stream SCROLLED events);
+ *  - TEXT_CHANGE/FOCUS/WINDOW never count (agent typing/navigation
+ *    generates all three).
+ * Wiring contract for AgentAccessibilityService (cross-lane, not
+ * yet wired): call [recordAgentAction] immediately before every
+ * performAction/gesture dispatch, feed CLICKED/SCROLLED events to
+ * [onEvent] with engine.busy, and on true call
+ * MachiService.onUserTakeover(). [reset] at each new task.
+ * Residual risk, stated plainly: an agent click echo delayed past
+ * the window (slow app) reads as takeover and stops the task —
+ * fail-safe direction, needs K13 timing verification.
+ */
+class TakeoverDetector(
+    private val agentActionWindowMs: Long = 900,
+    private val scrollAgentWindowMs: Long = 1500,
+    private val scrollPairMs: Long = 1200
+) {
+    private var lastAgentActionMs: Long? = null
+    private var lastUserScrollMs: Long? = null
+
+    @Synchronized fun recordAgentAction(nowMs: Long) {
+        lastAgentActionMs = nowMs
+    }
+
+    @Synchronized fun reset() {
+        lastAgentActionMs = null
+        lastUserScrollMs = null
+    }
+
+    @Synchronized fun onEvent(
+        event: TakeoverEvent,
+        pkg: String,
+        ownPkg: String,
+        busy: Boolean,
+        nowMs: Long
+    ): Boolean {
+        if (!busy || pkg.isBlank() || pkg == ownPkg) return false
+        if (pkg.contains("systemui") || pkg.contains("launcher") ||
+            pkg.contains("inputmethod") || pkg.contains("keyboard")
+        ) return false
+        val sinceAgent = lastAgentActionMs?.let { nowMs - it }
+        return when (event) {
+            TakeoverEvent.CLICK ->
+                sinceAgent == null || sinceAgent > agentActionWindowMs
+            TakeoverEvent.SCROLL -> {
+                if (sinceAgent != null && sinceAgent <= scrollAgentWindowMs) {
+                    false
+                } else {
+                    val prev = lastUserScrollMs
+                    lastUserScrollMs = nowMs
+                    prev != null && nowMs - prev <= scrollPairMs
+                }
+            }
+            TakeoverEvent.TEXT_CHANGE, TakeoverEvent.FOCUS,
+            TakeoverEvent.WINDOW -> false
+        }
+    }
+}
+
 /** Planner/reflector: did the action have the expected effect? */
 enum class ReflectVerdict { SUCCESS, NO_EFFECT, WRONG_SCREEN, LOOP }
 

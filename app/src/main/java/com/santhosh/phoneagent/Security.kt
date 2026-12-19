@@ -37,7 +37,9 @@ object Security{
    redact(text).take(4000)+"\n[END UNTRUSTED $label TEXT]"
  /** Labels whose tap commits send/order/pay/delete/call. A voice
   * "tap send" must never execute on the final transcript alone:
-  * HIGH = confirmation required (see Brain.clarification gate). */
+  * HIGH = gate ASKs with an exact-action question before execute
+  * (GovernanceGate.confirmQuestion; Brain.clarification is the
+  * safety net until the engine hook lands). */
  private val dangerousTapLabels=setOf("send","delete","pay","pay now",
    "place order","order","call","buy","buy now","remove","uninstall",
    "transfer","confirm payment","make payment","anupu","anuppu",
@@ -69,5 +71,31 @@ object Security{
    is AgentCommand.Multi->cmd.parts.map{risk(it)}.maxByOrNull{it.ordinal}?:Risk.LOW
    is AgentCommand.RoutineRun,is AgentCommand.RepeatLast->Risk.MEDIUM
    else->Risk.LOW}
+ /** Risk-based: a confirmation must happen SOMEWHERE in the flow
+  * before this commits. GovernanceGate is the policy layer on top
+  * (approval level + who asks); it calls this instead of keeping a
+  * second risk list. Round 3: previously no production caller. */
  fun needsConfirm(cmd:AgentCommand)=risk(cmd)==Risk.MEDIUM||risk(cmd)==Risk.HIGH
+ /** Laptop verbs that commit destructive/state-changing actions.
+  * Single list: the gate's consequential check and (cross-lane)
+  * the engine's risky check must agree — they diverged before
+  * (gate missed close/move/rename, engine confirmed them). */
+ val laptopRiskyWords=listOf("delete","remove","close","shutdown",
+   "restart","install","move","rename")
+ fun isRiskyLaptopCommand(command:String):Boolean=
+   laptopRiskyWords.any{command.lowercase().contains(it)}
+ /** True when AgentEngine.execute() already asks confirm() before
+  * committing this command (verified per branch, round 3 trace):
+  * WhatsApp send, call, share, undo-toggle (unfollow/unsubscribe/
+  * unlike), risky laptop. The gate still verdicts ASK for these,
+  * but GovernanceGate.confirmQuestion returns null so the engine
+  * hook must not double-ask. Everything else that needs confirm
+  * (dangerous TapText/AppFlow tap, Zomato cart, memory delete)
+  * has NO internal confirm — the gate question is the only ask. */
+ fun confirmsInternally(cmd:AgentCommand):Boolean=when(cmd){
+   is AgentCommand.WhatsAppMessage,is AgentCommand.CallContact,
+   is AgentCommand.ShareText->true
+   is AgentCommand.AppTask->cmd.action.isUndoToggle
+   is AgentCommand.LaptopCommand->isRiskyLaptopCommand(cmd.command)
+   else->false}
 }
