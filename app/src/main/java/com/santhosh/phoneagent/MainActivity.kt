@@ -89,9 +89,24 @@ class MainActivity : Activity() {
         logView.text = LogBus.all()
     }
 
+    private val statusTicker = object : Runnable {
+        override fun run() {
+            if (isDestroyed) return
+            refreshStatus()
+            mainHandler.postDelayed(this, 1000)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        mainHandler.removeCallbacks(statusTicker)
+        mainHandler.postDelayed(statusTicker, 1000)
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(statusTicker)
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -123,6 +138,10 @@ class MainActivity : Activity() {
             appendLine("State: ${MachiStatus.state}  Last: ${MachiStatus.lastCommand}")
             appendLine(WakeWordManager.statusLine(this@MainActivity))
             appendLine("Mic: ${MachiMic.fsm.state} (${MachiMic.fsm.owner})")
+            appendLine(VoiceStatus.line)
+            if (VoiceStatus.lastHeard.isNotBlank()) {
+                appendLine("Last heard: ${VoiceStatus.lastHeard}")
+            }
             appendLine()
             append("Health: "+HealthCheck.items(this@MainActivity).count{it.ok}+"/"+HealthCheck.items(this@MainActivity).size+" ok. Start MACHI, apram Hey Machi sollu.")
         }
@@ -173,22 +192,48 @@ class MainActivity : Activity() {
             }
             try {
                 startForegroundService(Intent(this,MachiService::class.java))
-                Toast.makeText(this,"MACHI standby. Hey Machi sollu!",Toast.LENGTH_LONG).show()
+                VoiceStatus.idle("start aagudhu…")
+                Toast.makeText(this,"🎤 MACHI listening start. Hey Machi sollu!",Toast.LENGTH_LONG).show()
+                statusView.postDelayed({ refreshStatus() }, 1200)
             } catch (e: Exception) {
                 Toast.makeText(this,"MACHI start aagala: ${e.message}",Toast.LENGTH_LONG).show()
             }
         })
         root.addView(bigButton("🎤 Ippo pesu (test command)") {
-            voice.speak("Sollu machi")
-            statusView.postDelayed({
-                voice.listen(
-                    onResult = { heard ->
-                        Toast.makeText(this, "Heard: $heard", Toast.LENGTH_LONG).show()
-                        engine.handleUtterance(heard)
-                    },
-                    onError = { msg -> voice.speak(msg) }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(
+                    arrayOf(Manifest.permission.RECORD_AUDIO), 1
                 )
-            }, 900)
+                Toast.makeText(this,
+                    "Mic permission kodu machi, apram marupadiyum Ippo pesu tap pannu",
+                    Toast.LENGTH_LONG).show()
+                return@bigButton
+            }
+            // Listen directly: speaking first held the mic floor and
+            // the recognizer heard our own TTS / timed out.
+            MachiStatus.transition(MachiState.LISTENING)
+            VoiceStatus.listening("LISTEN", VoiceStatus.locale)
+            refreshStatus()
+            Toast.makeText(this, "🎤 Pesu machi…", Toast.LENGTH_SHORT).show()
+            voice.listen(
+                onResult = { heard ->
+                    runOnUiThread {
+                        Toast.makeText(this, "Heard: $heard",
+                            Toast.LENGTH_LONG).show()
+                        refreshStatus()
+                    }
+                    engine.handleUtterance(heard)
+                },
+                onError = { msg ->
+                    runOnUiThread {
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        refreshStatus()
+                    }
+                    LogBus.log("Ippo pesu error: $msg")
+                }
+            )
         })
         root.addView(bigButton("⏹ Stop MACHI") { engine.stop(); stopService(Intent(this,MachiService::class.java)) })
 

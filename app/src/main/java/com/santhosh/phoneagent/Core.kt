@@ -211,6 +211,27 @@ class AnnotationGate {
     }
 }
 
+/** Live voice status for UI: what mic is doing, last heard/error. */
+object VoiceStatus {
+    @Volatile var line: String = "Voice: innum start pannala"
+    @Volatile var lastHeard: String = ""
+    @Volatile var lastError: String = ""
+    @Volatile var locale: String = "ta-IN"
+    fun listening(owner: String, locale: String) {
+        this.locale = locale
+        line = "🎤 Listening ($owner, $locale) — pesu machi"
+    }
+    fun heard(text: String) {
+        lastHeard = text; lastError = ""
+        line = "Heard: $text"
+    }
+    fun error(msg: String) {
+        lastError = msg
+        line = "Voice error: $msg"
+    }
+    fun idle(note: String) { line = "Voice: $note" }
+}
+
 /** Privacy dashboard log: what left device, when, where. Local only, user-clearable. */
 object PrivacyLog{
  private fun sp(c:Context)=c.getSharedPreferences("machi_privacy",Context.MODE_PRIVATE)

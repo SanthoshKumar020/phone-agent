@@ -597,13 +597,29 @@ fun main() {
             channelRequest = true, latestNeedsScroll = true,
             scrollsDone = 0) ==
             RecoveryLogic.YouTubeAction.SCROLL_TO_LATEST)
+    rcheck("yt-decide-scroll-aggressive-to-5",
+        RecoveryLogic.decideYouTube(
+            RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 0,
+            hasLatest = true, hasViewChannel = true,
+            channelRequest = true, latestNeedsScroll = true,
+            scrollsDone = 4) ==
+            RecoveryLogic.YouTubeAction.SCROLL_TO_LATEST)
     rcheck("yt-decide-scroll-bounded-then-tap",
         RecoveryLogic.decideYouTube(
             RecoveryLogic.YouTubeScreen.SEARCH_RESULTS, 0,
             hasLatest = true, hasViewChannel = true,
             channelRequest = true, latestNeedsScroll = true,
-            scrollsDone = 3) ==
+            scrollsDone = 5) ==
             RecoveryLogic.YouTubeAction.TAP_LATEST_VIDEO)
+    // Deep-link handle from the channel card; emails never match.
+    rcheck("yt-handle-extracted",
+        RecoveryLogic.youtubeHandle(listOf(
+            node(label = "@VjSiddhuVlog", l = 300, t = 1500, r = 700, b = 1580)
+        )) == "@VjSiddhuVlog")
+    rcheck("yt-handle-email-rejected",
+        RecoveryLogic.youtubeHandle(listOf(
+            node(label = "mail me at a@b.com please", l = 0, t = 0, r = 900, b = 80)
+        )) == null)
     // After scrolling, Latest title fully visible -> tappable, no scroll.
     val ytScrolled = listOf(
         node(label = "Latest from Vj Siddhu Vlogs",

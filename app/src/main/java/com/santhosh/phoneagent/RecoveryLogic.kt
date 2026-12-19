@@ -249,28 +249,63 @@ object RecoveryLogic {
      * or the popup's message/info quick actions, with the contact name
      * visible. Search results behind the popup do not mask it.
      */
+    /**
+     * Header title match: exact name, or name + a known header
+     * suffix ("SanRemes, tap here for contact info", verified badge
+     * merged into the label, presence line merged into desc).
+     * Never a mere contains: a bubble mentioning the name in the
+     * header band of someone else's chat must not count.
+     */
+    fun isHeaderTitle(node: ScreenNode, contact: String): Boolean {
+        val q = normalize(contact)
+        if (q.isEmpty() || node.editable) return false
+        val suffixes = listOf(
+            "verified", "online", "tap here for contact info",
+            "tap for contact info", "contact info", "business account",
+            "last seen", "typing", "recording audio"
+        )
+        return listOf(node.normLabel, node.normDesc).any { text ->
+            text == q || suffixes.any { suffix ->
+                text == "$q $suffix" || text.startsWith("$q $suffix ")
+            }
+        }
+    }
+
     fun classifyWhatsApp(
         nodes: List<ScreenNode>,
         contact: String,
-        screenWidth: Int
+        screenWidth: Int,
+        screenHeight: Int = 0
     ): WhatsAppScreen {
         val q = normalize(contact)
         val contactVisible = q.isNotEmpty() && nodes.any {
             !it.editable && (it.normLabel == q || it.normDesc == q)
         }
-        // CHAT_OPEN requires the contact's exact name in the title
-        // band (top of screen). A message box alone only proves SOME
+        // CHAT_OPEN requires the contact's name in the header band
+        // plus the Message box. A message box alone only proves SOME
         // chat is open: WhatsApp left open in Priya's chat must never
         // classify as Arun's chat, or the draft is typed (and, after
         // a confirmation naming Arun, sent) to the wrong person. An
-        // exact name lower down is just a message bubble. Wrong /
-        // variant-title chats fall through to UNKNOWN, whose recovery
-        // is Back to the chat list and search — fail safe, never guess.
-        val titleVisible = q.isNotEmpty() && nodes.any {
-            !it.editable && it.top in 0..TITLE_BAND_MAX_TOP &&
-                (it.normLabel == q || it.normDesc == q)
+        // exact name lower down is just a message bubble.
+        // Band is RELATIVE: on the K13 (2400px tall, screenshot
+        // 19 Dec 10:10) the SanRemes title sits at ~430px under a
+        // large header avatar, below the old fixed 360px band, so a
+        // verifiably open chat classified UNKNOWN and looped. 22% of
+        // height covers the header, still far above bubbles.
+        val titleBand = max(
+            TITLE_BAND_MAX_TOP,
+            if (screenHeight > 0) (screenHeight * 0.22).toInt() else 0
+        )
+        val titleVisible = nodes.any {
+            it.top in 0..titleBand && isHeaderTitle(it, contact)
         }
-        val messageBox = nodes.any { isMessageBox(it) }
+        // Message box: hinted editable, preferring the bottom-of-
+        // screen composer when height is known (a search field at
+        // the top mentioning "message" is not the composer).
+        val messageBox = nodes.any { node ->
+            isMessageBox(node) &&
+                (screenHeight <= 0 || node.top > screenHeight * 0.45)
+        }
         if (messageBox && titleVisible) return WhatsAppScreen.CHAT_OPEN
         if (messageBox && !nodes.any { isSearchBox(it) }) {
             return WhatsAppScreen.UNKNOWN
@@ -394,6 +429,25 @@ object RecoveryLogic {
 
     fun hasViewChannel(nodes: List<ScreenNode>): Boolean = nodes.any {
         !it.editable && (it.normLabel == "view channel" || it.normDesc == "view channel")
+    }
+
+    /**
+     * Channel @handle visible on results ("@VjSiddhuVlog"), for a
+     * deep link straight to youtube.com/@handle/videos — bypasses
+     * the sponsored card + clipped Latest shelf entirely. Only a
+     * standalone handle token counts, never an email-like string.
+     */
+    fun youtubeHandle(nodes: List<ScreenNode>): String? {
+        val handle = Regex("@[A-Za-z0-9][A-Za-z0-9._-]{2,}")
+        return nodes.asSequence()
+            .filter { !it.editable }
+            .flatMap { sequenceOf(it.label.trim(), it.desc.trim()) }
+            .firstNotNullOfOrNull { text ->
+                handle.find(text)?.value?.takeIf {
+                    text == it || text.startsWith("$it ") ||
+                        text.startsWith("$it\n") || text.startsWith("$it •")
+                }
+            }
     }
 
     // Sponsored ad on results (screenshot 19 Dec): ad card at top
@@ -623,7 +677,7 @@ object RecoveryLogic {
         if (!channelRequest) return YouTubeAction.TAP_FIRST_VIDEO
         // Latest shelf clipped at the bottom (ad + channel card fill
         // the screen): scroll it into view before any tap, bounded.
-        if (hasLatest && latestNeedsScroll && scrollsDone < 3 &&
+        if (hasLatest && latestNeedsScroll && scrollsDone < 5 &&
             state == YouTubeScreen.SEARCH_RESULTS
         ) return YouTubeAction.SCROLL_TO_LATEST
         return when (attempt) {

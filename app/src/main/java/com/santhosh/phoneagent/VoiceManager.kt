@@ -90,6 +90,9 @@ class VoiceManager(private val ctx: Context) {
         var recognizer: SpeechRecognizer? = null
         var usedOnDevice = false
         var retriedOnline = false
+        /** Locale fallback chain index: ta-IN -> en-IN -> en-US. */
+        var localeIndex = 0
+        var ready = false
         var lastPartial = ""
         var stableCount = 0
         /** When [lastPartial] was first seen; early-commit grace clock. */
@@ -349,6 +352,41 @@ class VoiceManager(private val ctx: Context) {
         }
     }
 
+    companion object {
+        /** Tamil first (Tanglish), then Indian English, then US. */
+        val LOCALES = listOf("ta-IN", "en-IN", "en-US")
+    }
+
+    private fun localeOf(s: Session): String =
+        LOCALES[s.localeIndex.coerceIn(0, LOCALES.lastIndex)]
+
+    /**
+     * Retry this session with the next fallback: on-device -> online
+     * first, then next locale. True if a retry was started. Wake
+     * sessions cycle back to ta-IN (standby must never die on one
+     * locale); command listens exhaust the chain then report.
+     */
+    private fun retryFallback(s: Session, why: String): Boolean {
+        if (s.usedOnDevice && !s.retriedOnline) {
+            s.retriedOnline = true
+            LogBus.log("STT fallback online ($why, ${localeOf(s)})")
+            destroyRecognizer(s); startRecognizer(s); return true
+        }
+        if (s.localeIndex < LOCALES.lastIndex) {
+            s.localeIndex++
+            LogBus.log("STT fallback locale ${localeOf(s)} ($why)")
+            destroyRecognizer(s); startRecognizer(s); return true
+        }
+        if (s.owner == MicOwner.WAKE) {
+            s.localeIndex = 0; s.retriedOnline = false
+            destroyRecognizer(s)
+            // Standby cycle must breathe, not hammer the recognizer.
+            main.postDelayed({ if (isLive(s)) startRecognizer(s) }, 700)
+            return true
+        }
+        return false
+    }
+
     private fun startRecognizer(s: Session) {
         // create*SpeechRecognizer can throw (no service / OEM bug);
         // an uncaught throw here would leave the session + mic floor
@@ -371,25 +409,32 @@ class VoiceManager(private val ctx: Context) {
         s.recognizer = sr
         listening = true
         sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { listening = true }
+            override fun onReadyForSpeech(params: Bundle?) {
+                listening = true; s.ready = true
+                VoiceStatus.listening(s.owner.name, localeOf(s))
+            }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
                 if (!isLive(s)) return
-                // On-device pack missing ta-IN: one online retry,
-                // same turn, instead of failing the command.
-                if (s.usedOnDevice && !s.retriedOnline && Build.VERSION.SDK_INT >= 31 &&
-                    (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        error == SpeechRecognizer.ERROR_CLIENT)
+                // Locale/device fallback: ta-IN on-device pack may be
+                // missing or deaf on this phone — try online, then
+                // en-IN, then en-US before giving up (wake cycles).
+                if (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                    error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_NO_MATCH ||
+                    error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                 ) {
-                    s.retriedOnline = true
-                    LogBus.log("STT: on-device ta-IN unavailable (err $error), online fallback")
-                    destroyRecognizer(s)
-                    startRecognizer(s)
-                    return
+                    // Command listen: only fall back on language/
+                    // client errors immediately; no-match gets ONE
+                    // locale switch (user may speak English), not all.
+                    val mayRetry = s.owner == MicOwner.WAKE ||
+                        error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                        s.localeIndex < 1
+                    if (mayRetry && retryFallback(s, "err $error")) return
                 }
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "Voice clear-a kekala machi. Marupadiyum sollu, illa type pannidu — example: Instagram la VJ Siddhu vlogs ah follow pannu"
@@ -437,21 +482,36 @@ class VoiceManager(private val ctx: Context) {
         })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ta-IN")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ta-IN")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeOf(s))
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeOf(s))
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            // Prefer-offline only for the on-device attempt; forcing
+            // it online can make the recognizer fail silently.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, s.usedOnDevice)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
                 if (s.owner == MicOwner.WAKE) 800 else 600)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 400)
         }
+        s.ready = false
+        VoiceStatus.listening(s.owner.name, localeOf(s))
         try {
             sr.startListening(intent)
         } catch (e: Exception) {
             finishWithError(s, "Mic start aagala: ${e.message}")
+            return
         }
+        // Watchdog: recognizer that never becomes ready (OEM service
+        // wedged) must error + restart, not sit IDLE forever.
+        main.postDelayed({
+            if (isLive(s) && !s.ready && s.recognizer === sr) {
+                LogBus.log("STT watchdog: no onReady in 6s (${localeOf(s)}), restarting")
+                if (!retryFallback(s, "watchdog")) {
+                    finishWithError(s, "Mic ready aagala machi, marupadiyum try pannu")
+                }
+            }
+        }, 6000)
     }
 
     /**
@@ -501,6 +561,7 @@ class VoiceManager(private val ctx: Context) {
     private fun finishWithResult(s: Session, text: String) {
         if (s.finished) return
         s.finished = true
+        if (s.owner == MicOwner.LISTEN) VoiceStatus.heard(text)
         destroyRecognizer(s)
         if (session === s) session = null
         listening = false
@@ -515,6 +576,7 @@ class VoiceManager(private val ctx: Context) {
     private fun finishWithError(s: Session, msg: String) {
         if (s.finished) return
         s.finished = true
+        if (s.owner == MicOwner.LISTEN) VoiceStatus.error(msg)
         destroyRecognizer(s)
         if (session === s) session = null
         listening = false

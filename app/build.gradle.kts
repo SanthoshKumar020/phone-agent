@@ -11,8 +11,8 @@ android {
         applicationId = "com.santhosh.phoneagent"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "4.8-round3"
+        versionCode = 14
+        versionName = "4.9-wa-header"
     }
 
     buildTypes {

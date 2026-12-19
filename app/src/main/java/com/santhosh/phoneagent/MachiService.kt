@@ -62,7 +62,11 @@ class MachiService:Service(){
   val n=Notification.Builder(this,"machi").setContentTitle("MACHI AI listening").setContentText("Say Hey Machi").setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(open).addAction(android.R.drawable.ic_media_pause,"Stop Assistant",stop).setOngoing(true).build()
   if(Build.VERSION.SDK_INT>=29) startForeground(42,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) else startForeground(42,n)
   return true}catch(e:Exception){LogBus.log("startForeground failed: ${e.message}");return false}}
- override fun onStartCommand(i:Intent?,f:Int,id:Int):Int{if(i?.action=="STOP"){stopSelf();return START_NOT_STICKY};return START_STICKY}
+ override fun onStartCommand(i:Intent?,f:Int,id:Int):Int{if(i?.action=="STOP"){stopSelf();return START_NOT_STICKY}
+  // Start tapped again while service already running: actually
+  // (re)start the listening loop instead of doing nothing.
+  if(!destroyed&&::wake.isInitialized){LogBus.log("MACHI start: listening loop (re)start");MachiStatus.transition(MachiState.STANDBY);wake.start()}
+  return START_STICKY}
  /**
   * User-touch takeover entry point for the accessibility lane:
   * AgentAccessibilityService should feed CLICKED/SCROLLED events

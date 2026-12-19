@@ -797,7 +797,17 @@ class AgentAccessibilityService : AccessibilityService() {
 
     /** Classify the WhatsApp screen (chat / profile popup / search…). */
     fun whatsAppScreenState(contact: String): RecoveryLogic.WhatsAppScreen =
-        RecoveryLogic.classifyWhatsApp(screenNodes(), contact, screenWidthPx())
+        RecoveryLogic.classifyWhatsApp(
+            screenNodes(), contact, screenWidthPx(), screenHeightPx()
+        )
+
+    /** Top-of-screen labels for diagnosing a missed chat header. */
+    fun headerDebugLine(): String =
+        screenNodes().filter { it.top in 0..(screenHeightPx() * 0.30).toInt() }
+            .mapNotNull { n ->
+                val t = n.label.ifBlank { n.desc }
+                if (t.isBlank()) null else "'${t.take(30)}'@${n.top}"
+            }.distinct().take(8).joinToString(" ")
 
     /**
      * Tap [contact]'s chat row at its TEXT AREA (middle band of the
@@ -1158,13 +1168,47 @@ class AgentAccessibilityService : AccessibilityService() {
         findEditableStrict(hints) != null
     }
 
-    /** Type only into a [hints]-matching field; false if none exists. */
+    /**
+     * Type only into a [hints]-matching field; false if none exists.
+     * Retries with a FRESH node each time (log 19 Dec 10:10: search
+     * field found, Type 'SanRemes' -> false, twice — the node from
+     * just after tapping Search is stale / not yet focused, and
+     * verify on that stale node fails even when text lands).
+     * Attempt 2+ taps the field first and lets it settle; success is
+     * verified on a freshly found field, not the stale node.
+     */
     fun typeIntoFieldStrict(text: String, hints: List<String>): Boolean {
-        val field = findEditableStrict(hints) ?: run {
-            LogBus.log("No strict text field for hints: ${hints.joinToString()}")
-            return false
+        for (attempt in 0..2) {
+            val field = findEditableStrict(hints) ?: run {
+                if (attempt == 2) {
+                    LogBus.log(
+                        "No strict text field for hints: ${hints.joinToString()}"
+                    )
+                }
+                return false
+            }
+            if (attempt > 0) {
+                field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                try { Thread.sleep(300) } catch (_: InterruptedException) { }
+                markDirty()
+            }
+            val fresh = if (attempt > 0) {
+                findEditableStrict(hints) ?: field
+            } else field
+            if (setTextInternal(fresh, text, prevalidated = true)) {
+                return true
+            }
+            // Text may have landed despite stale-node verify failing.
+            val landed = draftTextStrict(hints)
+            if (landed != null && landed.trim() == text.trim()) {
+                LogBus.log("Type '${text.take(40)}' verified on fresh field")
+                markDirty()
+                return true
+            }
+            markDirty()
         }
-        return setTextInternal(field, text, prevalidated = true)
+        return false
     }
 
     /**
@@ -1223,6 +1267,28 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     fun scrollForward(): Boolean = scroll(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+
+    /**
+     * Aggressive vertical page scroll: a real swipe gesture.
+     * ACTION_SCROLL_FORWARD on YouTube results can land on the
+     * horizontal "Latest" shelf and scroll it sideways, leaving the
+     * sponsored card on top and the video clipped at the bottom
+     * edge (screenshot 19 Dec). A vertical swipe always moves the
+     * page; ACTION_SCROLL is only the fallback if dispatch fails.
+     */
+    fun scrollPageDown(): Boolean {
+        val dm = resources.displayMetrics
+        val ok = swipe(
+            dm.widthPixels * 0.5f, dm.heightPixels * 0.82f,
+            dm.widthPixels * 0.5f, dm.heightPixels * 0.32f, 350
+        )
+        LogBus.log("Scroll page down gesture -> $ok")
+        return if (ok) true else scrollForward()
+    }
+
+    /** Visible YouTube @handle for channel deep-linking, or null. */
+    fun youtubeHandle(): String? =
+        RecoveryLogic.youtubeHandle(screenNodes())
 
     fun scrollBackward(): Boolean = scroll(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
 

@@ -64,6 +64,45 @@ fun main() {
     acheck("right-chat-open",
         RecoveryLogic.classifyWhatsApp(rightChat, "Arun", W) ==
             RecoveryLogic.WhatsAppScreen.CHAT_OPEN)
+    // K13 screenshot 19 Dec 10:10: chat open, Message box visible,
+    // but title at ~430px on a 2400px screen (large header avatar
+    // above it) fell below the old fixed 360px band -> UNKNOWN loop.
+    val tallChat = listOf(
+        node(desc = "SanRemes", cls = "android.widget.ImageView",
+            l = 390, t = 130, r = 690, b = 430, clickable = true),
+        node(label = "SanRemes", l = 380, t = 440, r = 700, b = 510),
+        node(label = "Morning machi v4.8 ready", l = 60, t = 560, r = 900, b = 700),
+        msgBox
+    )
+    acheck("tall-screen-chat-open",
+        RecoveryLogic.classifyWhatsApp(tallChat, "SanRemes", W, 2400) ==
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN)
+    // Header variant: name + contact-info suffix in desc.
+    val variantChat = listOf(
+        node(desc = "SanRemes, tap here for contact info",
+            l = 380, t = 440, r = 700, b = 510),
+        msgBox
+    )
+    acheck("header-variant-chat-open",
+        RecoveryLogic.classifyWhatsApp(variantChat, "SanRemes", W, 2400) ==
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN)
+    // Wrong chat on tall screen: Priya header, Arun bubble lower.
+    val tallWrong = listOf(
+        node(label = "Priya", l = 380, t = 440, r = 700, b = 510),
+        node(label = "Arun", l = 120, t = 900, r = 300, b = 970),
+        msgBox
+    )
+    acheck("tall-wrong-chat-not-open",
+        RecoveryLogic.classifyWhatsApp(tallWrong, "Arun", W, 2400) !=
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN)
+    // Name merely mentioned in header band of another chat: no.
+    val mentionChat = listOf(
+        node(label = "Priya and Arun group", l = 200, t = 440, r = 800, b = 510),
+        msgBox
+    )
+    acheck("header-mention-not-open",
+        RecoveryLogic.classifyWhatsApp(mentionChat, "Arun", W, 2400) !=
+            RecoveryLogic.WhatsAppScreen.CHAT_OPEN)
     // Search results still classify as search (no message box).
     val search = listOf(
         node(label = "Arun", id = "com.whatsapp:id/search_input",

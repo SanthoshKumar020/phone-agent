@@ -235,19 +235,23 @@ class SpeechRecognizerWakeEngine(
                 // back off instead of hammering the recognizer.
                 val delay = when {
                     msg.contains("Network", ignoreCase = true) ->
-                        minOf(30_000L, 3_000L * consecutiveErrors)
-                    consecutiveErrors > 5 -> 5_000L
-                    else -> 900L
+                        minOf(8_000L, 2_000L * consecutiveErrors)
+                    consecutiveErrors > 5 -> 3_000L
+                    else -> 700L
                 }
-                if (consecutiveErrors == 1 || consecutiveErrors % 10 == 0) {
-                    LogBus.log("Wake[$id] standby error x$consecutiveErrors: $msg (retry ${delay}ms)")
-                }
+                VoiceStatus.error("wake: $msg (retry ${delay / 1000}s)")
+                LogBus.log("Wake[$id] standby error x$consecutiveErrors: $msg (retry ${delay}ms)")
                 main.postDelayed({ if (gen == generation) loop() }, delay)
             },
             onPreempted = {
-                // Command/TTS took the mic. Stay desired; WakeWordManager
-                // resumes us via MachiMic.onFreed or its next start().
+                // Command/TTS took the mic. Stay desired; resume via
+                // onFreed AND a timed retry (onFreed can be replaced
+                // by another manager, leaving wake dead IDLE).
                 isActive = false
+                val gen = generation
+                main.postDelayed({
+                    if (desired && gen == generation && !isActive) loop()
+                }, 1200)
             }
         )
     }

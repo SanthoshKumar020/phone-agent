@@ -2283,6 +2283,16 @@ class AgentEngine(
             checkAlive()
             val after = s.whatsAppScreenState(contact)
             LogBus.log("WhatsApp after row tap state=$after attempt=$attempt")
+            if (after == RecoveryLogic.WhatsAppScreen.UNKNOWN) {
+                // Chat may be open under a header variant we missed;
+                // log the header so the next fix is exact, and give
+                // the composer a moment before deciding it is wrong.
+                LogBus.log("WhatsApp header nodes: ${s.headerDebugLine()}")
+                if (s.waitForEditableStrict(whatsAppMessageHints, 1500) { alive() } &&
+                    s.whatsAppScreenState(contact) ==
+                    RecoveryLogic.WhatsAppScreen.CHAT_OPEN
+                ) return true
+            }
             if (after == RecoveryLogic.WhatsAppScreen.CHAT_OPEN) return true
             // PROFILE_POPUP / SEARCH_RESULTS / UNKNOWN all loop back
             // into decideWhatsApp above — never stuck on the popup.
@@ -2428,6 +2438,29 @@ class AgentEngine(
         query: String,
         channel: Boolean
     ): Boolean {
+        // Deep link first when the channel @handle is on the results
+        // card: youtube.com/@handle/videos skips the sponsored card
+        // and the clipped Latest shelf that kept defeating taps.
+        if (channel) {
+            val handle = s.youtubeHandle()
+            if (handle != null) {
+                LogBus.log("YouTube deep link $handle/videos")
+                if (AppLauncher.openUrl(
+                        ctx, "https://www.youtube.com/$handle/videos"
+                    )
+                ) {
+                    checkAlive()
+                    settle(2200, quietMs = 200)
+                    checkAlive()
+                    if (s.youTubeScreenState(query) ==
+                        RecoveryLogic.YouTubeScreen.PLAYING
+                    ) return true
+                    if (openChannelVideosAndPlay(s, query)) return true
+                    checkAlive()
+                    recoverYouTubeToResults(s, query)
+                }
+            }
+        }
         var attempt = 0
         var scrollsDone = 0
         while (attempt <= RecoveryLogic.MAX_YOUTUBE_ATTEMPTS) {
@@ -2449,7 +2482,7 @@ class AgentEngine(
                     // into view (never tap the ad), then re-decide
                     // without consuming a strategy attempt.
                     LogBus.log("YouTube Latest clipped, scrolling down")
-                    s.scrollForward()
+                    s.scrollPageDown()
                     scrollsDone++
                     checkAlive()
                     settle(1400, quietMs = 180)
@@ -2468,9 +2501,9 @@ class AgentEngine(
                     // never tap the sponsored Watch/Sign up CTA.
                     var tappedLatest = s.clickLatestVideo(query)
                     var scrollRetry = 0
-                    while (tappedLatest == null && scrollRetry < 3) {
+                    while (tappedLatest == null && scrollRetry < 5) {
                         LogBus.log("Latest video not tappable, scrolling")
-                        s.scrollForward()
+                        s.scrollPageDown()
                         scrollRetry++
                         checkAlive()
                         settle(1400, quietMs = 180)
@@ -2515,8 +2548,8 @@ class AgentEngine(
                         // first video below it / below the fold.
                         var first = s.clickFirstVideo(query)
                         var scrollRetry = 0
-                        while (first == null && scrollRetry < 3) {
-                            s.scrollForward()
+                        while (first == null && scrollRetry < 5) {
+                            s.scrollPageDown()
                             scrollRetry++
                             checkAlive()
                             settle(1400, quietMs = 180)
@@ -2556,8 +2589,8 @@ class AgentEngine(
         // card: scroll and retry, ad candidates are excluded.
         var tapped = s.clickFirstVideo(query)
         var scrollRetry = 0
-        while (tapped == null && scrollRetry < 3) {
-            s.scrollForward()
+        while (tapped == null && scrollRetry < 5) {
+            s.scrollPageDown()
             scrollRetry++
             checkAlive()
             settle(1400, quietMs = 180)
